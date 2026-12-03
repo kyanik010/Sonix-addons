@@ -38,11 +38,13 @@ import { getProxyConfig } from './proxy';
 // EPG support (can be disabled via env)
 import { EPGService } from './epg/service';
 import { normalizeChannelName } from './epg/nameMap';
+import { getTaxonomyService, ChannelRecord } from './channels/taxonomy';
+import { getConfigStore, RuntimeClientConfig, UnauthorizedClientError } from './storage/configStore';
 
 
 // Hardening: log and survive unexpected errors
-process.on('uncaughtException', (err: unknown) => { try { console.error('[VAVOO] uncaughtException', err); } catch { } });
-process.on('unhandledRejection', (reason: unknown) => { try { console.error('[VAVOO] unhandledRejection', reason); } catch { } });
+process.on('uncaughtException', (err: unknown) => { try { console.error('[SONIX] uncaughtException', err); } catch { } });
+process.on('unhandledRejection', (reason: unknown) => { try { console.error('[SONIX] unhandledRejection', reason); } catch { } });
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -71,10 +73,11 @@ const VAVOO_API_UA = 'okhttp/4.11.0';
 const VAVOO_PING_UA = 'electron-fetch/1.0 electron (+https://github.com/arantes555/electron-fetch)';
 const VAVOO_RESOLVE_UA = 'MediaHubMX/2';
 const VAVOO_TS_UA = 'VAVOO/2.6';
-// Absolute fallback artwork used across poster/logo/background to avoid relative paths not supported by clients
-const TVVOO_FALLBACK_ABS = 'https://raw.githubusercontent.com/qwertyuiop8899/tvvoo/refs/heads/main/public/tvvoo.png';
-const PLACEHOLD_BG = '12052b';
-const PLACEHOLD_FG = '00FFD1';
+// Absolute SONIX artwork used across manifest/poster/logo/background
+const SONIX_LOGO_URL = 'https://raw.githubusercontent.com/kyanik010/New-sonix/Back9/app/src/main/res/drawable-nodpi/liquid_logo_horizontal.png';
+const TVVOO_FALLBACK_ABS = SONIX_LOGO_URL;
+const PLACEHOLD_BG = '0C0F24';
+const PLACEHOLD_FG = '8A6CFF';
 const PLACEHOLD_FONT = 'montserrat';
 const PLACEHOLD_POSTER_SIZE = '600x900';
 const PLACEHOLD_LOGO_SIZE = '900x270';
@@ -208,7 +211,7 @@ function deriveLandscapeFromPortrait(url?: string): string | undefined {
 }
 
 function formatPlaceholderText(name: string, multiline = false): string {
-    const cleaned = cleanupChannelName(name || 'TVVOO').replace(/\s+/g, ' ').trim().toUpperCase() || 'TVVOO';
+    const cleaned = cleanupChannelName(name || 'SONIX').replace(/\s+/g, ' ').trim().toUpperCase() || 'SONIX';
     return multiline ? cleaned.split(' ').join('\\n') : cleaned;
 }
 
@@ -1373,41 +1376,21 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
     }
 }
 
+const SONIX_EMPTY_DESCRIPTION = 'مرحباً بك في SONIX — مكتبتك فارغة حالياً — أضف قنواتك المفضلة وخصص تجربة المشاهدة الخاصة بك.';
+
 const manifest: Manifest = {
-    id: 'org.stremio.vavoo.clean',
-    version: '5.1.0',
+    id: 'org.sonix.addons',
+    version: '5.2.0',
     name: 'Sonix Addons',
-    description: "Stremio addon that lists VAVOO TV channels and resolves clean HLS using the viewer's IP.",
-    background: 'https://raw.githubusercontent.com/qwertyuiop8899/StreamViX/refs/heads/main/public/backround.png',
-    logo: 'https://raw.githubusercontent.com/kyanik010/New-sonix/Back9/app/src/main/res/drawable-nodpi/liquid_logo_horizontal.png',
+    description: SONIX_EMPTY_DESCRIPTION,
+    background: SONIX_LOGO_URL,
+    logo: SONIX_LOGO_URL,
     types: ['tv'],
-    // Explicitly include both 'vavoo' and 'vavoo_' so clients that match prefixes strictly will route streams here
+    // Explicitly include both 'vavoo' and 'vavoo_' so clients match our deterministic channel IDs
     idPrefixes: ['vavoo', 'vavoo_'],
-    catalogs: [
-        // TV catalogs for Discovery (with genres)
-        ...SUPPORTED_COUNTRIES.map(c => ({
-            id: buildTvCatalogId(c.id),
-            type: 'tv' as const,
-            name: `TvVoo • ${c.name}`,
-            extra: [
-                ...(c.id === EPG_COUNTRY_ID ? [{ name: 'date', isRequired: false }] : []),
-                { name: 'skip', isRequired: false }
-            ]
-        })),
-        // TV Search catalogs (search only, not shown in Discovery)
-        ...SUPPORTED_COUNTRIES.map(c => ({
-            id: `vavoo_search_${c.id}`,
-            type: 'tv' as const,
-            name: `🔎 ${c.name}`,
-            extra: [{ name: 'search', isRequired: true }]
-        }))
-    ],
+    catalogs: [],
     resources: ['catalog', 'meta', 'stream'],
-    behaviorHints: { configurable: true, configurationRequired: false, epgProvider: true } as any,
-    stremioAddonsConfig: {
-        issuer: "https://stremio-addons.net",
-        signature: "eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0..AEkVpgWVbgdJjE3cp31T4Q.CPmNnZ_2DJV3-gvqMSQf3p23an-90tk1gFl9nd0GEgw27DAn6gBnKPMQsSn0bJwOC4xuGpGpswN5FqTaae6rPs1WQGbvAMINuihb2WTvMpBw3rE1Plt8S_rRvsW1FBWO.QTNtrqn1tT7IiJcZ-kO6PA"
-    }
+    behaviorHints: { configurable: true, configurationRequired: true, epgProvider: true } as any,
 };
 
 const builder = new addonBuilder(manifest);
@@ -1429,202 +1412,129 @@ if (VAVOO_DISABLE_EPG) {
     epg.refresh().catch(() => { });
 }
 
-// Catalog handler: list Vavoo channels for the selected country
+// Helper to score search relevance for client-selected channels
+function filterChannelsBySearch(channels: ChannelRecord[], searchQ: string): ChannelRecord[] {
+    const qNorm = normalizeName(searchQ);
+    const rawLower = searchQ.trim().toLowerCase();
+    const qTokens = qNorm.split(' ').filter(Boolean);
+    const maxErrors = (len: number) => {
+        if (len <= 3) return 0;
+        if (len <= 5) return 1;
+        if (len <= 8) return 2;
+        return 3;
+    };
+    const scored: Array<{ ch: ChannelRecord; score: number }> = [];
+    for (const ch of channels) {
+        const lower = ch.name.toLowerCase();
+        if (lower === rawLower) { scored.push({ ch, score: -1 }); continue; }
+        if (lower.includes(rawLower)) { scored.push({ ch, score: 0 }); continue; }
+        const n = normalizeName(ch.baseName);
+        const nWords = n.split(' ').filter(Boolean);
+        if (qNorm && n.includes(qNorm)) { scored.push({ ch, score: 0.25 }); continue; }
+        const allTokens = qTokens.length > 0 && qTokens.every(t => n.includes(t));
+        if (allTokens) { scored.push({ ch, score: 0.5 }); continue; }
+        if (!qNorm) continue;
+        const fullDist = levenshtein(qNorm, n);
+        const allowed = maxErrors(qNorm.length);
+        if (fullDist <= allowed) { scored.push({ ch, score: fullDist }); continue; }
+        let tokenMatches = 0;
+        let tokenScore = 0;
+        for (const qt of qTokens) {
+            const tAllowed = maxErrors(qt.length);
+            let bestDist = qt.length + 1;
+            for (const nw of nWords) {
+                const d = levenshtein(qt, nw);
+                if (d < bestDist) bestDist = d;
+                if (nw.startsWith(qt) || qt.startsWith(nw)) { bestDist = 0; break; }
+            }
+            if (bestDist <= tAllowed) { tokenMatches++; tokenScore += bestDist; }
+        }
+        if (qTokens.length > 0 && tokenMatches === qTokens.length) {
+            scored.push({ ch, score: 1 + tokenScore });
+        }
+    }
+    scored.sort((a, b) => a.score - b.score);
+    return scored.map(s => s.ch);
+}
+
+// Catalog handler: strictly scoped to the requesting client's saved library and chosen categories
 builder.defineCatalogHandler(async ({ id, type, extra }: { id: string; type: string; extra?: any }) => {
     try {
-        console.log('[CATALOG] Request:', { id, type, extra: JSON.stringify(extra) });
-        
-        // Handle standard TV catalogs, Home-enabled TV catalogs, and Search catalogs
-        let country = SUPPORTED_COUNTRIES.find(c => id === buildTvCatalogId(c.id));
-        let isSearchCatalog = false;
-        let isHomeCatalog = false;
-        if (!country) {
-            country = SUPPORTED_COUNTRIES.find(c => id === buildTvCatalogId(c.id, true));
-            isHomeCatalog = !!country;
+        if (type !== 'tv') return { metas: [] };
+        const store = requestContext.getStore();
+        const clientCfg = store?.clientConfig;
+        if (!clientCfg || !Array.isArray(clientCfg.selectedChannels) || clientCfg.selectedChannels.length === 0) {
+            return { metas: [] };
         }
-        if (!country) {
-            country = SUPPORTED_COUNTRIES.find(c => id === `vavoo_search_${c.id}`);
-            isSearchCatalog = true;
+
+        const catPrefix = 'sonix_cat_';
+        if (!id.startsWith(catPrefix)) {
+            return { metas: [] };
         }
-        if (!country) return { metas: [] };
-        
+        const catSlug = id.slice(catPrefix.length).trim();
+        const taxonomy = getTaxonomyService();
+        const groups = taxonomy.groupClientChannelsByCategory(clientCfg.selectedChannels, clientCfg.selectedCategories);
+        const targetGroup = groups.find(g => g.category.slug === catSlug);
+        if (!targetGroup || targetGroup.channels.length === 0) {
+            return { metas: [] };
+        }
+
+        let selectedList = targetGroup.channels.slice();
         const searchQ: string = typeof (extra as any)?.search === 'string' ? String((extra as any).search).trim() : '';
-        console.log('[CATALOG] Country:', country.id, '| searchQ:', JSON.stringify(searchQ), '| isSearchCatalog:', isSearchCatalog);
-        
-        // Search catalog requires a search query
-        if (isSearchCatalog && !searchQ) return { metas: [] };
-        
-        // On-demand: fetch catalog for this country if not cached yet
-        const items: any[] = await getOrFetchCountryCatalog(country.id);
-        console.log('[CATALOG] Items from catalog:', items.length);
-        const selectedGenre = extra && typeof (extra as any).genre === 'string' ? String((extra as any).genre) : undefined;
-        const treatAsAll = isAllGenre(selectedGenre);
-        const hasGenreKey = !!extra && Object.prototype.hasOwnProperty.call(extra, 'genre');
-        // Do not return empty catalogs on initial Discover load.
-        // If no genre/search is provided, return the full list for both legacy and home-enabled ids.
-        // Use metas cache when possible
-        const countryKey = country.id;
-        type MetasCacheEntry = { updatedAt: number; metas: any[] };
-        (globalThis as any).__vavooMetasCache = (globalThis as any).__vavooMetasCache || {};
-        const metasCache: Record<string, MetasCacheEntry> = (globalThis as any).__vavooMetasCache;
+        if (searchQ) {
+            selectedList = filterChannelsBySearch(selectedList, searchQ);
+        }
+
         const isGuideRequest = !!(extra && typeof (extra as any).date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(String((extra as any).date).trim()));
         const guideDateStr = isGuideRequest ? String((extra as any).date).trim() : null;
         const skipVal = (extra && typeof (extra as any).skip !== 'undefined') ? Math.max(0, parseInt(String((extra as any).skip), 10) || 0) : null;
-        // Cache only the unfiltered full catalog (no search, no specific genre, no date, no skip)
-        const useCache = (!selectedGenre || treatAsAll) && !searchQ && !isGuideRequest && skipVal === null;
-        if (useCache) {
-            const cached = metasCache[countryKey];
-            if (cached && Array.isArray(cached.metas) && cached.metas.length > 0) {
-                return { metas: cached.metas };
-            }
-        }
-        // Grab EPG index only for Italy
-        const enableEpg = country.id === 'it';
-        const epgIdx = enableEpg ? epg.getIndex() : null;
-        // First pass: compute cleaned names
-        const cleaned = items.map((it: any) => cleanupChannelName(it?.name || 'Unknown'));
-        // Prepare array and sort with priority: SKY -> EUROSPORT -> DAZN -> A-Z
-        let rows = items.map((it: any, idx: number) => ({ it, baseName: cleaned[idx] || 'Unknown' }));
-        // Filter out channels belonging to banned categories (e.g., "Eventi Live")
-        rows = rows.filter(r => {
-            const hint = getResolvedHint(country.id, r.baseName);
-            return !isBannedCategory(hint.cat);
-        });
-        if (selectedGenre && !treatAsAll) {
-            rows = rows.filter(r => {
-                const hint = getResolvedHint(country.id, r.baseName);
-                const cat = hint.cat;
-                return cat && normCatStr(cat) === normCatStr(selectedGenre);
-            });
-        }
-        // Ricerca fuzzy con Levenshtein: ammette errori di battitura
-        if (searchQ) {
-            const qNorm = normalizeName(searchQ);
-            const qTokens = qNorm.split(' ').filter(Boolean);
-            // Soglia errori ammessi in base alla lunghezza della query
-            const maxErrors = (len: number) => {
-                if (len <= 3) return 0;
-                if (len <= 5) return 1;
-                if (len <= 8) return 2;
-                return 3;
-            };
-            type ScoredRow = { row: typeof rows[0]; score: number };
-            const scored: ScoredRow[] = [];
-            for (const r of rows) {
-                const n = normalizeName(r.baseName);
-                const nWords = n.split(' ').filter(Boolean);
-                // 1) Exact substring match (migliore)
-                if (n.includes(qNorm)) { scored.push({ row: r, score: 0 }); continue; }
-                // 2) Tutti i token della query presenti come sottostringa
-                const allTokens = qTokens.length > 0 && qTokens.every(t => n.includes(t));
-                if (allTokens) { scored.push({ row: r, score: 0.5 }); continue; }
-                // 3) Levenshtein su tutta la stringa normalizzata
-                const fullDist = levenshtein(qNorm, n);
-                const allowed = maxErrors(qNorm.length);
-                if (fullDist <= allowed) { scored.push({ row: r, score: fullDist }); continue; }
-                // 4) Levenshtein per ogni token della query vs ogni parola del nome
-                let tokenMatches = 0;
-                let tokenScore = 0;
-                for (const qt of qTokens) {
-                    const tAllowed = maxErrors(qt.length);
-                    let bestDist = qt.length + 1;
-                    for (const nw of nWords) {
-                        const d = levenshtein(qt, nw);
-                        if (d < bestDist) bestDist = d;
-                    }
-                    // Controlla anche se il token è contenuto in qualche parola (prefisso)
-                    for (const nw of nWords) {
-                        if (nw.startsWith(qt) || qt.startsWith(nw)) { bestDist = 0; break; }
-                    }
-                    if (bestDist <= tAllowed) { tokenMatches++; tokenScore += bestDist; }
-                }
-                if (qTokens.length > 0 && tokenMatches === qTokens.length) {
-                    scored.push({ row: r, score: 1 + tokenScore }); continue;
-                }
-                // 5) Fallback: Levenshtein su substring scorrevole del nome (per nomi lunghi)
-                if (qNorm.length >= 3 && n.length > qNorm.length) {
-                    let bestSub = qNorm.length;
-                    for (let i = 0; i <= n.length - qNorm.length; i++) {
-                        const sub = n.slice(i, i + qNorm.length);
-                        const d = levenshtein(qNorm, sub);
-                        if (d < bestSub) bestSub = d;
-                    }
-                    if (bestSub <= allowed) { scored.push({ row: r, score: 2 + bestSub }); continue; }
-                }
-            }
-            // Ordina per score (piu basso = migliore corrispondenza)
-            scored.sort((a, b) => a.score - b.score);
-            rows = scored.map(s => s.row);
-            console.log('[CATALOG] Search results:', rows.length, '| top 3:', rows.slice(0, 3).map(r => r.baseName));
-        }
-        // Ordinamento: se c'e ricerca, mantieni ordine per rilevanza; altrimenti priorita brand + A-Z
-        if (!searchQ) {
-            const priorityOf = (name: string): number => {
-                const n = name.toLowerCase();
-                if (/\bsky\b/.test(n)) return 0;
-                if (/\beurosport\b/.test(n)) return 1;
-                if (/\bdazn\b/.test(n)) return 2;
-                return 3;
-            };
-            rows.sort((a, b) => {
-                const pa = priorityOf(a.baseName);
-                const pb = priorityOf(b.baseName);
-                if (pa !== pb) return pa - pb;
-                return a.baseName.localeCompare(b.baseName, 'it', { sensitivity: 'base' });
-            });
-        }
-        // Group rows by baseName to create a single meta per channel with multiple streams
-        const groups = new Map<string, { baseName: string; items: any[] }>();
-        for (const r of rows) {
-            const key = r.baseName;
-            const g = groups.get(key) || { baseName: key, items: [] };
-            g.items.push(r.it);
-            groups.set(key, g);
-        }
-        const allGroups = Array.from(groups.values());
+
         const PAGE_SIZE = 100;
-        let pagedGroups = allGroups;
+        let paged = selectedList;
         if (skipVal !== null) {
-            if (skipVal >= allGroups.length) {
+            if (skipVal >= selectedList.length) {
                 return isGuideRequest
-                    ? { metasDetailed: [], cacheMaxAge: 300, staleRevalidate: 1800, staleError: 604800 }
-                    : { metas: [], cacheMaxAge: 300, staleRevalidate: 1800, staleError: 604800 };
+                    ? { metasDetailed: [], cacheMaxAge: 120 }
+                    : { metas: [], cacheMaxAge: 120 };
             }
-            pagedGroups = allGroups.slice(skipVal, skipVal + PAGE_SIZE);
+            paged = selectedList.slice(skipVal, skipVal + PAGE_SIZE);
         }
 
-        // If Stremio native EPG guide is requested (date extra provided)
-        if (isGuideRequest) {
-            const metasDetailed = pagedGroups.map(({ baseName, items: groupItems }) => {
-                const hint = getResolvedHint(country.id, baseName);
-                const fallbackArt = fallbackPosterAbsUrl || TVVOO_FALLBACK_ABS;
-                const actualLogoArt = hint.logo || undefined;
-                const logoArt = actualLogoArt || getPlaceholderLogo(baseName);
-                const posterArt = country.id === 'it'
-                    ? getItalyCoverPortrait(baseName) || getItalyGeneratedCoverPortrait(baseName) || actualLogoArt || getPlaceholderPoster(baseName)
-                    : getWorldCoverPortrait(baseName) || actualLogoArt || getPlaceholderPoster(baseName);
-                const backgroundArt = country.id === 'it'
-                    ? getItalyCoverLandscape(baseName) || getItalyGeneratedCoverLandscape(baseName) || actualLogoArt || fallbackArt || undefined
-                    : getWorldCoverLandscape(baseName) || actualLogoArt || fallbackArt || undefined;
-                const cat = hint.cat;
-                const channelId = `vavoo_${encodeURIComponent(baseName)}|group:${country.id}`;
+        const epgIdx = epg ? epg.getIndex() : null;
+        const buildArt = (ch: ChannelRecord) => {
+            const baseName = ch.baseName;
+            const cid = ch.countryId;
+            const hint = getResolvedHint(cid, baseName);
+            const fallbackArt = fallbackPosterAbsUrl || SONIX_LOGO_URL;
+            const actualLogoArt = ch.logo || hint.logo || undefined;
+            const logoArt = actualLogoArt || getPlaceholderLogo(baseName);
+            const posterArt = cid === 'it'
+                ? getItalyCoverPortrait(baseName) || getItalyGeneratedCoverPortrait(baseName) || ch.poster || actualLogoArt || getPlaceholderPoster(baseName)
+                : getWorldCoverPortrait(baseName) || ch.poster || actualLogoArt || getPlaceholderPoster(baseName);
+            const backgroundArt = cid === 'it'
+                ? getItalyCoverLandscape(baseName) || getItalyGeneratedCoverLandscape(baseName) || ch.background || actualLogoArt || fallbackArt
+                : getWorldCoverLandscape(baseName) || ch.background || actualLogoArt || fallbackArt;
+            return { logoArt, posterArt, backgroundArt, actualLogoArt };
+        };
 
+        if (isGuideRequest && guideDateStr) {
+            const metasDetailed = paged.map(ch => {
+                const { logoArt, posterArt, backgroundArt } = buildArt(ch);
                 let videos: any[] = [];
-                if (enableEpg && epg && typeof epg.getProgrammesForDate === 'function') {
-                    const key = normalizeChannelName(baseName);
+                if (ch.countryId === EPG_COUNTRY_ID && epg && typeof epg.getProgrammesForDate === 'function') {
+                    const key = normalizeChannelName(ch.baseName);
                     const candidates = epgIdx?.nameToIds?.[key] || [];
-                    videos = epg.getProgrammesForDate(candidates, guideDateStr!, channelId);
+                    videos = epg.getProgrammesForDate(candidates, guideDateStr, ch.id);
                 }
-
                 return {
-                    id: channelId,
+                    id: ch.id,
                     type: 'tv',
-                    name: baseName,
-                    poster: posterArt || actualLogoArt || getPlaceholderPoster(baseName),
+                    name: ch.name,
+                    poster: posterArt,
                     posterShape: 'square' as any,
-                    logo: logoArt || getPlaceholderLogo(baseName),
-                    background: backgroundArt || actualLogoArt || fallbackArt || undefined,
-                    genres: (cat && !isBannedCategory(cat)) ? [cat] : undefined,
+                    logo: logoArt,
+                    background: backgroundArt,
+                    genres: [targetGroup.category.name],
                     behaviorHints: {
                         isLive: true,
                         hasScheduledVideos: videos.length > 0
@@ -1632,114 +1542,53 @@ builder.defineCatalogHandler(async ({ id, type, extra }: { id: string; type: str
                     videos
                 };
             });
-            return {
-                metasDetailed,
-                cacheMaxAge: 300,
-                staleRevalidate: 1800,
-                staleError: 604800
-            };
+            return { metasDetailed, cacheMaxAge: 120 };
         }
 
-        // Build metas (one per baseName group)
-        const metas = pagedGroups.map(({ baseName, items: groupItems }) => {
-            const hint = getResolvedHint(country.id, baseName);
-            const fallbackArt = fallbackPosterAbsUrl || TVVOO_FALLBACK_ABS;
-            const actualLogoArt = hint.logo || undefined;
-            const logoArt = actualLogoArt || getPlaceholderLogo(baseName);
-            const posterArt = country.id === 'it'
-                ? getItalyCoverPortrait(baseName) || getItalyGeneratedCoverPortrait(baseName) || actualLogoArt || getPlaceholderPoster(baseName)
-                : getWorldCoverPortrait(baseName) || actualLogoArt || getPlaceholderPoster(baseName);
-            const backgroundArt = country.id === 'it'
-                ? getItalyCoverLandscape(baseName) || getItalyGeneratedCoverLandscape(baseName) || actualLogoArt || fallbackArt || undefined
-                : getWorldCoverLandscape(baseName) || actualLogoArt || fallbackArt || undefined;
-            const cat = hint.cat;
-            // EPG (Italy only)
-            let description: string | undefined = undefined;
-            if (enableEpg && epgIdx) {
+        const metas = paged.map(ch => {
+            const { logoArt, posterArt, backgroundArt } = buildArt(ch);
+            let description: string | undefined = ch.brandName
+                ? `${targetGroup.category.name} • ${ch.quality}`
+                : `${targetGroup.category.name}`;
+            if (ch.countryId === EPG_COUNTRY_ID && epgIdx) {
                 try {
-                    const key = normalizeChannelName(baseName);
+                    const key = normalizeChannelName(ch.baseName);
                     const candidates = epgIdx.nameToIds?.[key] || [];
                     let nowTitle: string | undefined;
                     let nowDesc: string | undefined;
                     let nextTitle: string | undefined;
                     let nextDesc: string | undefined;
-                    let usedChId: string | undefined;
-                    const short = (s?: string) => {
-                        if (!s) return '';
-                        const t = s.trim();
-                        const MAX = 280;
-                        return t.length > MAX ? t.slice(0, MAX) : t;
-                    };
                     for (const chId of candidates) {
                         const nn = epgIdx.nowNext?.[chId];
-                        if (nn?.now && !nowTitle) { nowTitle = nn.now.title; nowDesc = nn.now.desc; usedChId ||= chId; }
-                        if (nn?.next && !nextTitle) { nextTitle = nn.next.title; nextDesc = nn.next.desc; usedChId ||= chId; }
+                        if (nn?.now && !nowTitle) { nowTitle = nn.now.title; nowDesc = nn.now.desc; }
+                        if (nn?.next && !nextTitle) { nextTitle = nn.next.title; nextDesc = nn.next.desc; }
                         if (nowTitle && nextTitle) break;
                     }
-                    try {
-                        const sameText = (a?: string, b?: string) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase();
-                        const ch = usedChId && epgIdx.byChannel ? epgIdx.byChannel[usedChId] : undefined;
-                        if (ch && ch.length) {
-                            const nowMs = Date.now();
-                            let curIdx = -1;
-                            for (let i = 0; i < ch.length; i++) {
-                                const p = ch[i];
-                                if (nowMs >= p.start && nowMs < p.stop) { curIdx = i; break; }
-                            }
-                            const findDistinctNext = (startIdx: number, nowT?: string) => {
-                                for (let j = Math.max(0, startIdx + 1); j < ch.length; j++) {
-                                    const cand = ch[j];
-                                    if (!nowT || !sameText(cand.title, nowT)) return cand;
-                                }
-                                return undefined;
-                            };
-                            const candidate = findDistinctNext(curIdx, nowTitle);
-                            if ((!nextTitle && candidate) || (candidate && nowTitle && sameText(nextTitle, nowTitle))) {
-                                nextTitle = candidate.title;
-                                nextDesc = candidate.desc;
-                            }
-                            if (nextTitle && nowTitle && sameText(nextTitle, nowTitle)) {
-                                nextTitle = undefined; nextDesc = undefined;
-                            }
-                        }
-                    } catch { }
-                    const reduce15 = (s?: string) => {
-                        if (!s) return '';
-                        const t = s.trim();
-                        const cut = Math.max(0, Math.floor(t.length * 0.85));
-                        return t.slice(0, cut);
-                    };
-                    const nowDescReduced = reduce15(nowDesc);
-                    if (nowTitle || nowDesc || nextTitle || nextDesc) {
-                        const parts = [] as string[];
-                        if (nowTitle || nowDescReduced) parts.push(`🔴 ${[nowTitle, short(nowDescReduced)].filter(Boolean).join(' — ')}`);
-                        if (nextTitle || nextDesc) parts.push(`➡️ ${[nextTitle, short(nextDesc)].filter(Boolean).join(' — ')}`);
-                        description = parts.join('  •  ');
-                    }
+                    const parts: string[] = [];
+                    if (nowTitle || nowDesc) parts.push(`🔴 ${[nowTitle, (nowDesc || '').trim().slice(0, 220)].filter(Boolean).join(' — ')}`);
+                    if (nextTitle || nextDesc) parts.push(`➡️ ${[nextTitle, (nextDesc || '').trim().slice(0, 220)].filter(Boolean).join(' — ')}`);
+                    if (parts.length) description = parts.join('  •  ');
                 } catch { }
             }
             return {
-                id: `vavoo_${encodeURIComponent(baseName)}|group:${country.id}`,
+                id: ch.id,
                 type: 'tv',
-                name: baseName,
-                poster: posterArt || actualLogoArt || getPlaceholderPoster(baseName),
+                name: ch.name,
+                poster: posterArt,
                 posterShape: 'square' as any,
-                logo: logoArt || getPlaceholderLogo(baseName),
-                background: backgroundArt || actualLogoArt || fallbackArt || undefined,
+                logo: logoArt,
+                background: backgroundArt,
                 description,
-                genres: (cat && !isBannedCategory(cat)) ? [cat] : undefined,
+                genres: [targetGroup.category.name],
                 behaviorHints: {
                     isLive: true
                 }
             };
         });
-        if (useCache) {
-            // Only store non-empty results to avoid persisting a transient empty state
-            if (metas.length > 0) metasCache[countryKey] = { updatedAt: Date.now(), metas };
-        }
-        return { metas, cacheMaxAge: 300 };
+
+        return { metas, cacheMaxAge: 120 };
     } catch (e) {
-        console.error('Catalog error:', e);
+        console.error('[SONIX][CATALOG] Error:', e);
         return { metas: [] };
     }
 });
@@ -1879,20 +1728,25 @@ builder.defineMetaHandler(async ({ type, id }: { type: string; id: string }) => 
     }
 });
 
-// Stream handler: resolve using viewer IP via ipLocation in ping signature
+// Stream handler: resolve using viewer IP via ipLocation in ping signature & server-side decrypted per-client proxy
 // Keep a short-lived map from stream id -> last seen client IP (filled by Express middleware below)
 const lastIpByStreamId = new Map<string, { ip: string; ts: number }>();
-// Keep a short-lived map from stream id -> last seen MediaFlow config (mfu/mfp) parsed by Express middleware
-const lastMfByStreamId = new Map<string, { url: string; psw: string; ts: number }>();
-// Keep a short-lived map from stream id -> last seen cfg path segment (e.g. "it-cln") filled by Express middleware
-const lastCfgByStreamId = new Map<string, { cfg: string; ts: number }>();
-
 
 builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
     try {
-        const fullId = id;
         const cleanId = (id || '').replace(/:epg:.*$/, '');
         id = cleanId;
+
+        const store = requestContext.getStore();
+        const clientCfg = store?.clientConfig;
+        // Enforce client library isolation: unconfigured root cannot stream channels, and a client only streams its selected channels
+        if (!clientCfg || !Array.isArray(clientCfg.selectedChannels) || clientCfg.selectedChannels.length === 0) {
+            return { streams: [] };
+        }
+        if (!clientCfg.selectedChannels.includes(cleanId)) {
+            return { streams: [] };
+        }
+
         // Accept both 'vavoo:<...>' (legacy) and 'vavoo_<...>' (current)
         let rest = '';
         if (id.startsWith('vavoo:')) rest = id.slice('vavoo:'.length);
@@ -1902,34 +1756,19 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
         const name = decodeURIComponent(nameEnc || '');
         const urlDec = decodeURIComponent(urlEnc || '');
         const vavooUrl = urlDec;
-        // Group mode: id like vavoo_<baseName>|group:<cid>
         const isGroup = urlDec.startsWith('group:');
         const groupCid = isGroup ? urlDec.split(':')[1] : '';
-        // Per-request proxy override via cfg path segments: /cfg-...-mfu_<b64url>-mfp_<b64url>/stream/...
+
+        // Proxy configuration comes EXCLUSIVELY from decrypted server-side ConfigStore record
         let mfUrl: string | null = null;
         let mfPsw: string | null = null;
-        let cfgSeg = '';
-        try {
-            const seenCfg = lastCfgByStreamId.get(fullId) || lastCfgByStreamId.get(cleanId);
-            if (seenCfg && (Date.now() - seenCfg.ts) < 120000) {
-                cfgSeg = seenCfg.cfg;
-            }
-            console.log('[STREAM] cfgSeg:', cfgSeg, '| cfgCached:', !!cfgSeg);
-            // Stop at the next token boundary (-mfp_ for mfu; end for mfp)
-            // Match tokens at hyphen boundaries to avoid accidental spillover
-            const mfu = cfgSeg.match(/(?:^|-)mfu_([A-Za-z0-9_-]+?)(?=-mfp_|$)/);
-            const mfp = cfgSeg.match(/(?:^|-)mfp_([A-Za-z0-9_-]+?)(?=$)/);
-            if (mfu && mfu[1]) mfUrl = sanitizeBaseUrl(fromB64UrlSafe(mfu[1])) || null;
-            if (mfp && mfp[1]) mfPsw = fromB64UrlSafe(mfp[1]) || null;
-        } catch { }
-        // Detect "-cln" (show clean alongside proxy) flag in cfg path
-        const showClean = /(?:^|-)cln(?:-|$)/i.test(cfgSeg);
-        // Detect "-pxt_mfl" flag: when set, build proxy URLs in Mediaflow extractor format
-        // (default = easyproxy / classic /proxy/hls/manifest.m3u8 path)
-        const useMediaflowExtractor = /(?:^|-)pxt_mfl(?:-|$)/i.test(cfgSeg);
-        // If mfUrl is set but password is missing, use placeholder
-        if (mfUrl && !mfPsw) mfPsw = 'password';
-        console.log('[STREAM] showClean:', showClean, '| mfUrl:', !!mfUrl, '| mfPsw:', !!mfPsw, '| proxyType:', useMediaflowExtractor ? 'mediaflow' : 'easyproxy');
+        const useMediaflowExtractor = clientCfg.proxyMode === 'mediaflow';
+        const showClean = Boolean(clientCfg.showClean);
+        if (clientCfg.proxyMode !== 'none' && clientCfg.proxyUrl) {
+            mfUrl = sanitizeBaseUrl(clientCfg.proxyUrl) || null;
+            mfPsw = clientCfg.proxyPassword || 'password';
+        }
+
         const buildUserProxyUrl = (origUrl: string): string => {
             if (useMediaflowExtractor) {
                 return buildMediaflowExtractorUrl(origUrl, { baseUrl: mfUrl as string, password: mfPsw as string });
@@ -1939,23 +1778,8 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
         const buildCleanBehaviorHints = (_hdrs?: Record<string, string>) => ({
             isLive: true
         });
-        // Fallback: only use cached mfu/mfp if request lacks cfg context entirely, or had proxy tokens
-        // Do NOT reuse cached proxy when current request has a cfg without mfu/mfp (clean path)
-        if ((!mfUrl || !mfPsw) && id) {
-            try {
-                const hasCfgPrefix = !!cfgSeg;
-                const hasProxyTokens = /(?:^|-)mfu_|(?:^|-)mfp_/.test(cfgSeg);
-                const allowCache = !hasCfgPrefix || hasProxyTokens;
-                if (allowCache) {
-                    const seen = lastMfByStreamId.get(fullId) || lastMfByStreamId.get(cleanId);
-                    if (seen && (Date.now() - seen.ts) < 120000) {
-                        if (!mfUrl) mfUrl = seen.url;
-                        if (!mfPsw) mfPsw = seen.psw;
-                    }
-                }
-            } catch { }
-        }
-        // If group: build streams from all URLs that match this base channel name in the selected country
+
+        // If group: build streams from all URLs that match this base channel name
         if (isGroup) {
             const cid = groupCid;
             const items = await getOrFetchCountryCatalog(cid);
@@ -1967,38 +1791,35 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
             for (let i = 0; i < matches.length; i++) {
                 const it = matches[i];
                 const title = matches.length > 1 ? `${name} (${i + 1})` : name;
-                // Mode 1: MFP proxy → Proxy (+ optional Clean)
                 if (mfUrl && mfPsw) {
                     const proxied = buildUserProxyUrl(it.url);
-                    streams.push({ name: 'Proxy', title: `[🛰️] ${title}` as any, url: proxied });
+                    streams.push({ name: 'SONIX Proxy', title: `[🛰️] ${title}` as any, url: proxied });
                     if (showClean) {
                         try {
                             const resolved = await resolveVavooCleanUrl(it.url, clientIp);
                             if (resolved) {
                                 const hdrs = resolved.headers || defaultHdrs;
-                                streams.push({ name: 'Vavoo', title: `[🏠] ${title}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
+                                streams.push({ name: 'SONIX', title: `[🏠] ${title}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
                             }
                         } catch { }
                     }
                 } else if (isProxyEnabled()) {
                     const proxied = wrapStreamUrl(it.url);
-                    streams.push({ name: 'Proxy', title: `[🛰️] ${title}` as any, url: proxied });
+                    streams.push({ name: 'SONIX Proxy', title: `[🛰️] ${title}` as any, url: proxied });
                     if (showClean) {
                         try {
                             const resolved = await resolveVavooCleanUrl(it.url, clientIp);
                             if (resolved) {
                                 const hdrs = resolved.headers || defaultHdrs;
-                                streams.push({ name: 'Vavoo', title: `[🏠] ${title}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
+                                streams.push({ name: 'SONIX', title: `[🏠] ${title}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
                             }
                         } catch { }
                     }
                 } else {
-                    // Default (no proxy): No-Freeze (auto-refresh) + Clean fallback
-                    const store = requestContext.getStore();
-                    const currentHost = store?.host || lastRequestHost || 'https://test2.pizzapi.uk';
+                    const currentHost = store?.host || lastRequestHost || `http://localhost:${port}`;
                     const noFreezeUrl = `${currentHost}/live/manifest.m3u8?url=${encodeURIComponent(it.url)}`;
                     streams.push({
-                        name: 'NoFreeze',
+                        name: 'SONIX NoFreeze',
                         title: `[⚡] ${title} (No-Freeze)` as any,
                         url: noFreezeUrl,
                         behaviorHints: { isLive: true } as any
@@ -2007,15 +1828,13 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
                         const resolved = await resolveVavooCleanUrl(it.url, clientIp);
                         if (resolved) {
                             const hdrs = resolved.headers || defaultHdrs;
-                            streams.push({ name: 'Vavoo', title: `[🏠] ${title} (Clean)`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
+                            streams.push({ name: 'SONIX', title: `[🏠] ${title} (Direct)`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
                         }
                     } catch { }
                 }
             }
-            // Extra fallback: direct play3 links from the public live2 index
             try {
                 const play3 = await play3UrlsFor(cid, baseName);
-                // Cap V2 so a slow mirror never delays NoFreeze/Clean
                 const v2 = await Promise.race([
                     Promise.all(play3.map(u => resolveVavooV2(u).catch(() => null))),
                     new Promise<(string | null)[]>(r => setTimeout(() => r([]), 6000)),
@@ -2023,101 +1842,89 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
                 v2.forEach((u, i) => {
                     if (!u) return;
                     const t = play3.length > 1 ? `${name} (${i + 1})` : name;
-                    streams.push({ name: 'Vavoo', title: `[🔓] ${t} (V2)` as any, url: u, behaviorHints: buildCleanBehaviorHints(defaultHdrs) as any });
+                    streams.push({ name: 'SONIX', title: `[🔓] ${t} (HD Mirror)` as any, url: u, behaviorHints: buildCleanBehaviorHints(defaultHdrs) as any });
                 });
                 play3.forEach((u, i) => {
                     const t = play3.length > 1 ? `${name} (${i + 1})` : name;
-                    streams.push({ name: 'Vavoo', title: `[▶️] ${t} (Play3)` as any, url: u, behaviorHints: buildCleanBehaviorHints(defaultHdrs) as any });
+                    streams.push({ name: 'SONIX', title: `[▶️] ${t} (Backup)` as any, url: u, behaviorHints: buildCleanBehaviorHints(defaultHdrs) as any });
                 });
             } catch { }
-            const store = requestContext.getStore();
-            const currentReqUrl = store?.url || lastRequestUrl || '';
             return { streams };
         }
-        // Single stream mode: return all stream types for this vavoo URL
+
+        // Single stream mode
         const streams: Stream[] = [];
         let clientIp = getClientIpFromReq(req as any);
         if (!clientIp) clientIp = lastIpByStreamId.get(id)?.ip || null;
-        // Stale-cache cleanup
         const now = Date.now();
         for (const [k, v] of Array.from(lastIpByStreamId.entries())) {
             if (now - v.ts > 120000) lastIpByStreamId.delete(k);
         }
-        for (const [k, v] of Array.from(lastMfByStreamId.entries())) {
-            if (now - v.ts > 120000) lastMfByStreamId.delete(k);
-        }
-        for (const [k, v] of Array.from(lastCfgByStreamId.entries())) {
-            if (now - v.ts > 120000) lastCfgByStreamId.delete(k);
-        }
         const defaultHdrs = { 'User-Agent': VAVOO_API_UA, 'Referer': 'https://vavoo.to/', 'Origin': 'https://vavoo.to' } as Record<string, string>;
-        // Mode 1: MFP proxy → Proxy (+ optional Clean)
         if (vavooUrl && mfUrl && mfPsw) {
             const proxied = buildUserProxyUrl(vavooUrl);
-            streams.push({ name: 'Proxy', title: `[🛰️] ${name}` as any, url: proxied });
+            streams.push({ name: 'SONIX Proxy', title: `[🛰️] ${name}` as any, url: proxied });
             if (showClean) {
-                vdbg('STREAM', { name, vavooUrl, clientIp });
                 try {
                     const resolved = await resolveVavooCleanUrl(vavooUrl, clientIp);
                     if (resolved) {
                         const hdrs = resolved.headers || defaultHdrs;
-                        streams.push({ name: 'Vavoo', title: `[🏠] ${name}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
+                        streams.push({ name: 'SONIX', title: `[🏠] ${name}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
                     }
                 } catch { }
             }
         } else if (isProxyEnabled() && vavooUrl) {
             const proxied = wrapStreamUrl(vavooUrl);
-            streams.push({ name: 'Proxy', title: `[🛰️] ${name}` as any, url: proxied });
+            streams.push({ name: 'SONIX Proxy', title: `[🛰️] ${name}` as any, url: proxied });
             if (showClean) {
-                vdbg('STREAM', { name, vavooUrl, clientIp });
                 try {
                     const resolved = await resolveVavooCleanUrl(vavooUrl, clientIp);
                     if (resolved) {
                         const hdrs = resolved.headers || defaultHdrs;
-                        streams.push({ name: 'Vavoo', title: `[🏠] ${name}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
+                        streams.push({ name: 'SONIX', title: `[🏠] ${name}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
                     }
                 } catch { }
             }
         } else if (vavooUrl) {
-            // Default (no proxy): No-Freeze (auto-refresh) + Clean fallback
-            const store = requestContext.getStore();
-            const currentHost = store?.host || lastRequestHost || 'https://test2.pizzapi.uk';
+            const currentHost = store?.host || lastRequestHost || `http://localhost:${port}`;
             const noFreezeUrl = `${currentHost}/live/manifest.m3u8?url=${encodeURIComponent(vavooUrl)}`;
             streams.push({
-                name: 'NoFreeze',
+                name: 'SONIX NoFreeze',
                 title: `[⚡] ${name} (No-Freeze)` as any,
                 url: noFreezeUrl,
                 behaviorHints: { isLive: true } as any
             });
-            vdbg('STREAM', { name, vavooUrl, clientIp });
             try {
                 const resolved = await resolveVavooCleanUrl(vavooUrl, clientIp);
                 if (resolved) {
                     const hdrs = resolved.headers || defaultHdrs;
-                    streams.push({ name: 'Vavoo', title: `[🏠] ${name} (Clean)`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
+                    streams.push({ name: 'SONIX', title: `[🏠] ${name} (Direct)`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
                 }
             } catch { }
         }
-
-        const store = requestContext.getStore();
-        const currentReqUrl = store?.url || lastRequestUrl || '';
         return { streams };
     } catch (e) {
-        console.error('Stream error:', e);
+        console.error('[SONIX][STREAM] Error:', e);
         return { streams: [] };
     }
 });
 
-// Minimal install/landing page
 const router = getRouter(builder.getInterface());
 const app = express();
 app.set('trust proxy', true);
+app.use(express.json({ limit: '2mb' }));
 
-// AsyncLocalStorage context for request-scoped host and url
-const requestContext = new AsyncLocalStorage<{ host: string; url: string }>();
+// AsyncLocalStorage context for request-scoped host, url, and authenticated client runtime config
+const requestContext = new AsyncLocalStorage<{
+    host: string;
+    url: string;
+    clientId?: string;
+    clientConfig?: RuntimeClientConfig | null;
+}>();
 let lastRequestHost = '';
 let lastRequestUrl = '';
 
-// Global CORS for Stremio Web and clients that require it
+// CORS policy: wildcard '*' for Stremio addon public endpoints; strict same-host origin for /api/clients*
 app.use((req: Request, res: Response, next: NextFunction) => {
     const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
     const hostStr = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
@@ -2127,9 +1934,25 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     if (hostUrl) lastRequestHost = hostUrl;
     if (reqUrl) lastRequestUrl = reqUrl;
 
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', '*'); // Allow all headers
+    const isClientApi = reqUrl.startsWith('/api/clients');
+    if (isClientApi) {
+        const origin = String(req.headers.origin || '');
+        if (origin && hostStr) {
+            try {
+                const u = new URL(origin);
+                if (u.host === hostStr) {
+                    res.setHeader('Access-Control-Allow-Origin', origin);
+                    res.setHeader('Vary', 'Origin');
+                }
+            } catch { }
+        }
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Sonix-Token');
+    } else {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', '*');
+    }
     if (req.method === 'OPTIONS') return res.sendStatus(204);
 
     requestContext.run({ host: hostUrl, url: reqUrl }, () => {
@@ -2323,7 +2146,7 @@ const liveManifestManager = new LiveManifestManager();
 // --- END MANIFEST-ONLY NO-FREEZE MANAGER ---
 
 // Live M3U8 Manifest Proxy Endpoint (Auto token renewal, 0% video bandwidth)
-app.get(['/live/manifest.m3u8', '/:cfg/live/manifest.m3u8', '/cfg-:cfg/live/manifest.m3u8'], async (req: Request, res: Response) => {
+app.get(['/live/manifest.m3u8', '/c/:clientId/live/manifest.m3u8'], async (req: Request, res: Response) => {
     const playUrl = String(req.query.url || '');
     if (!playUrl) {
         return res.status(400).send('Missing url parameter');
@@ -2349,286 +2172,431 @@ app.get(['/live/manifest.m3u8', '/:cfg/live/manifest.m3u8', '/cfg-:cfg/live/mani
     }
 });
 
-app.get(['/cfg-:cfg/free/manifest.json', '/cfg-:cfg/force/manifest.json', '/cfg-:cfg/manifest.json'], (req: Request, res: Response) => {
-    try {
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-        res.setHeader('Pragma', 'no-cache');
-        res.setHeader('Expires', '0');
-        const raw = String(req.params.cfg || '');
-        // Split include/exclude by "-ex-" delimiter (case-insensitive)
-        const [incPart, excPart] = raw.split(/-ex-/i);
-        const incTokens = (incPart || '').split('-').map(s => s.trim()).filter(Boolean);
-        const excTokens = (excPart || '').split('-').map(s => s.trim()).filter(Boolean);
-        // Extract any mfu/mfp tokens and remove them from the country lists
-        const incStr = incTokens.join('-');
-        const mfu = incStr.match(/(?:^|-)mfu_([A-Za-z0-9_-]+?)(?=-mfp_|$)/);
-        const mfp = incStr.match(/(?:^|-)mfp_([A-Za-z0-9_-]+?)(?=$)/);
-        // Now filter out the mfu_/mfp_ tokens and 'res' flag from tokens arrays so they aren't treated as country codes
-        const isProxyToken = (tok: string) => /^mfu_[A-Za-z0-9_-]+$|^mfp_[A-Za-z0-9_-]+$/i.test(tok);
-        const isSpecialToken = (tok: string) => isProxyToken(tok) || tok.toLowerCase() === 'cln' || tok.toLowerCase() === 'pxt_mfl' || tok.toLowerCase() === HOME_CATALOG_TOKEN;
-        const incList = incTokens.filter(t => !isSpecialToken(t));
-        const excList = excTokens.filter(t => !isSpecialToken(t));
-        const showHomeCatalog = incTokens.some(t => t.toLowerCase() === HOME_CATALOG_TOKEN);
-        // Validate against supported country ids
-        const validIds = new Set(SUPPORTED_COUNTRIES.map(c => c.id));
-        const include = incList.map(id => id.toLowerCase()).filter(id => validIds.has(id));
-        const exclude = excList.map(id => id.toLowerCase()).filter(id => validIds.has(id));
-        const countries = SUPPORTED_COUNTRIES.filter(c => (include.length ? include.includes(c.id) : true) && !exclude.includes(c.id));
-        // Detect optional embedded proxy segments in cfg string: ...-mfu_<b64url>-mfp_<b64url>
-        let mfUrl = '';
-        let mfPsw = '';
-        if (mfu && mfu[1]) mfUrl = sanitizeBaseUrl(fromB64UrlSafe(mfu[1]));
-        if (mfp && mfp[1]) mfPsw = fromB64UrlSafe(mfp[1]);
-        const dyn = {
-            ...manifest,
-            behaviorHints: { ...(manifest as any).behaviorHints, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
-            catalogs: [
-                // TV catalogs for Discovery
-                ...countries.map(c => {
-                    const opts = categoriesOptionsForCountry(c.id);
-                    const extra: any[] = [
-                        ...(c.id === EPG_COUNTRY_ID ? [{ name: 'date', isRequired: false }] : []),
-                        { name: 'skip', isRequired: false }
-                    ];
-                    if (opts.length) extra.push({ name: 'genre', options: opts, isRequired: false } as any);
-                    return { id: buildTvCatalogId(c.id, showHomeCatalog), type: 'tv' as const, name: `TvVoo • ${c.name}`, extra };
-                }),
-                // TV Search catalogs (search only)
-                ...countries.map(c => ({
-                    id: `vavoo_search_${c.id}`,
-                    type: 'tv' as const,
-                    name: `🔎 ${c.name}`,
-                    extra: [{ name: 'search', isRequired: true }]
-                }))
-            ],
-        } as Manifest & { behaviorHints?: any };
-        if (mfUrl && mfPsw) (dyn as any).behaviorHints = { ...(dyn as any).behaviorHints, proxy: { url: mfUrl, psw: mfPsw } };
-        res.end(JSON.stringify(dyn));
-    } catch (e) {
-        res.status(500).json({ err: 'bad-config' });
-    }
-});
-
-// Also support '/configure/:cfg/manifest.json' by delegating to the same logic
-app.get(['/configure/:cfg/free/manifest.json', '/configure/:cfg/manifest.json'], (req: Request, res: Response, next: NextFunction) => {
-    // Re-route to '/:cfg/manifest.json'
-    const freeSuffix = req.url.includes('/free/') ? '/free' : '';
-    (req as any).url = `/${encodeURIComponent(String(req.params.cfg || ''))}${freeSuffix}/manifest.json`;
-    next();
-});
-app.get(['/:cfg/free/manifest.json', '/:cfg/manifest.json'], (req: Request, res: Response) => {
-    try {
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-        res.setHeader('Pragma', 'no-cache');
-        res.setHeader('Expires', '0');
-        const raw = String(req.params.cfg || '');
-        const parts = raw.split('&').filter(Boolean);
-        const cfg: Record<string, string> = {};
-        for (const p of parts) {
-            const [k, v] = p.split('=');
-            if (!k) continue;
-            cfg[decodeURIComponent(k)] = decodeURIComponent(v || '');
-        }
-        const showHomeCatalog = isTruthyToggle(cfg.homeCatalog) || isTruthyToggle(cfg.home) || isTruthyToggle(cfg.hc);
-        const include = cfg.include ? cfg.include.split(',').map(s => s.trim()) : null;
-        const exclude = cfg.exclude ? cfg.exclude.split(',').map(s => s.trim()) : [];
-        const countries = SUPPORTED_COUNTRIES.filter(c => (include ? include.includes(c.id) : true) && !exclude.includes(c.id));
-        const dyn = {
-            ...manifest,
-            behaviorHints: { ...(manifest as any).behaviorHints, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
-            catalogs: [
-                // TV catalogs for Discovery
-                ...countries.map(c => {
-                    const opts = categoriesOptionsForCountry(c.id);
-                    const extra: any[] = [
-                        { name: 'search', isRequired: false },
-                        { name: 'skip', isRequired: false },
-                        ...(c.id === EPG_COUNTRY_ID ? [{ name: 'date', isRequired: false }] : [])
-                    ];
-                    if (opts.length) extra.push({ name: 'genre', options: opts, isRequired: false } as any);
-                    return { id: buildTvCatalogId(c.id, showHomeCatalog), type: 'tv' as const, name: `Vavoo TV • ${c.name}`, extra };
-                }),
-                // TV Search catalogs (search only)
-                ...countries.map(c => ({
-                    id: `vavoo_search_${c.id}`,
-                    type: 'tv' as const,
-                    name: `🔎  ${c.name}`,
-                    extra: [{ name: 'search', isRequired: true }]
-                }))
-            ],
-        } as Manifest;
-        res.end(JSON.stringify(dyn));
-    } catch (e) {
-        res.status(500).json({ err: 'bad-config' });
-    }
-});
-// Query-based: /manifest.json?include=it,uk&exclude=de
-app.get(['/free/manifest.json', '/manifest.json'], (req: Request, res: Response) => {
+// Root unconfigured Manifest: strictly empty by default, zero country/random channels
+app.get(['/free/manifest.json', '/manifest.json'], (_req: Request, res: Response) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
-    // include=it,uk or exclude=de,fr
-    const showHomeCatalog = isTruthyToggle(req.query.homeCatalog) || isTruthyToggle(req.query.home) || isTruthyToggle(req.query.hc);
-    const include = typeof req.query.include === 'string' ? String(req.query.include).split(',').map(s => s.trim()) : null;
-    const exclude = typeof req.query.exclude === 'string' ? String(req.query.exclude).split(',').map(s => s.trim()) : [];
-    const countries = SUPPORTED_COUNTRIES.filter(c => (include ? include.includes(c.id) : true) && !exclude.includes(c.id));
-    const dyn = {
+    res.json({
         ...manifest,
-        behaviorHints: { ...(manifest as any).behaviorHints, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
-        catalogs: [
-            // TV catalogs for Discovery
-            ...countries.map(c => {
-                const opts = categoriesOptionsForCountry(c.id);
-                const extra: any[] = [
-                    { name: 'search', isRequired: false },
-                    { name: 'skip', isRequired: false },
-                    ...(c.id === EPG_COUNTRY_ID ? [{ name: 'date', isRequired: false }] : [])
-                ];
-                if (opts.length) extra.push({ name: 'genre', options: opts, isRequired: false } as any);
-                return { id: buildTvCatalogId(c.id, showHomeCatalog), type: 'tv' as const, name: `Vavoo TV • ${c.name}`, extra };
-            }),
-            // TV Search catalogs (search only)
-            ...countries.map(c => ({
-                id: `vavoo_search_${c.id}`,
-                type: 'tv' as const,
-                name: `🔎 ${c.name}`,
-                extra: [{ name: 'search', isRequired: true }]
-            }))
-        ],
-    } as Manifest;
-    res.end(JSON.stringify(dyn));
+        catalogs: [],
+        behaviorHints: {
+            configurable: true,
+            configurationRequired: true,
+            epgProvider: true,
+        },
+    });
 });
-app.use('/catalog', (_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Cache-Control', 'no-store');
-    next();
+
+// Reject legacy URL-embedded Base64 config routes so secrets can never live in URLs
+app.get(['/cfg-:cfg/*', '/cfg-:cfg', '/configure/:cfg/*'], (_req: Request, res: Response) => {
+    res.status(410).json({
+        error: 'legacy-url-config-removed',
+        message: 'SONIX Addons now uses encrypted per-client libraries. Open /configure to create your personal manifest.',
+    });
 });
-app.use('/stream', (_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Cache-Control', 'no-store');
-    next();
+
+// --- SONIX Library & Client Configuration APIs ---
+
+function extractEditToken(req: Request): string {
+    const auth = String(req.headers.authorization || '');
+    if (auth.toLowerCase().startsWith('bearer ')) {
+        return auth.slice(7).trim();
+    }
+    const headerTok = String(req.headers['x-sonix-token'] || '').trim();
+    return headerTok;
+}
+
+function buildClientSummary(cfg: { selectedChannels: string[]; selectedCategories?: string[] }) {
+    const taxonomy = getTaxonomyService();
+    const groups = taxonomy.groupClientChannelsByCategory(cfg.selectedChannels, cfg.selectedCategories);
+    const resolvedChannels = taxonomy.resolveSelectedChannels(cfg.selectedChannels);
+    return {
+        totalChannels: resolvedChannels.length,
+        totalCategories: groups.length,
+        categories: groups.map(g => ({
+            slug: g.category.slug,
+            name: g.category.name,
+            nameAr: g.category.nameAr,
+            kind: g.category.kind,
+            count: g.channels.length,
+            channels: g.channels.map(ch => ({
+                id: ch.id,
+                name: ch.name,
+                quality: ch.quality,
+                logo: ch.logo || null,
+                brandName: ch.brandName || null,
+            })),
+        })),
+    };
+}
+
+app.get('/api/status', async (_req: Request, res: Response) => {
+    const store = getConfigStore();
+    try { await store.init(); } catch { }
+    const taxonomy = getTaxonomyService();
+    const report = taxonomy.buildTaxonomyReport();
+    res.json({
+        ok: true,
+        app: 'Sonix Addons',
+        version: manifest.version,
+        storage: store.getStorageInfo(),
+        library: {
+            totalUniqueChannels: report.totalUniqueChannels,
+            totalCategories: report.categories.length,
+            classifiedCount: report.classifiedCount,
+            unclassifiedCount: report.unclassifiedCount,
+            classificationCoveragePct: report.classificationCoveragePct,
+            rulesVersion: report.rulesVersion,
+        },
+    });
 });
-// Prefixed routes (path-based config)
-app.use('/:cfg/catalog', (_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Cache-Control', 'no-store');
-    next();
+
+app.get('/api/library', (req: Request, res: Response) => {
+    const includeUnclassified = String(req.query.includeUnclassified ?? '1') !== '0';
+    const taxonomy = getTaxonomyService();
+    const categories = taxonomy.getCategories({ includeUnclassified });
+    const report = taxonomy.buildTaxonomyReport();
+    res.json({
+        categories,
+        stats: {
+            totalUniqueChannels: report.totalUniqueChannels,
+            classifiedCount: report.classifiedCount,
+            unclassifiedCount: report.unclassifiedCount,
+            classificationCoveragePct: report.classificationCoveragePct,
+            qualityBreakdown: report.qualityBreakdown,
+            rulesVersion: report.rulesVersion,
+        },
+    });
 });
-app.use('/:cfg/stream', (req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Cache-Control', 'no-store');
-    next();
+
+app.get('/api/library/category/:slug', (req: Request, res: Response) => {
+    const slug = String(req.params.slug || '').trim();
+    const taxonomy = getTaxonomyService();
+    const category = taxonomy.getCategoryMeta(slug);
+    if (!category) {
+        return res.status(404).json({ error: 'category-not-found' });
+    }
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    const quality = typeof req.query.quality === 'string' ? req.query.quality : 'ALL';
+    const offset = Math.max(0, parseInt(String(req.query.offset || '0'), 10) || 0);
+    const limit = Math.max(1, Math.min(2000, parseInt(String(req.query.limit || '500'), 10) || 500));
+    const { total, items } = taxonomy.getChannelsByCategory(slug, { search, quality, offset, limit });
+    const allIds = taxonomy.getAllChannelIdsForCategory(slug);
+    res.json({
+        category,
+        total,
+        offset,
+        limit,
+        allIds,
+        items: items.map(ch => ({
+            id: ch.id,
+            name: ch.name,
+            quality: ch.quality,
+            brand: ch.brand || null,
+            brandName: ch.brandName || null,
+            categories: ch.categories,
+            logo: ch.logo || ch.poster || null,
+        })),
+    });
 });
-app.use('/cfg-:cfg/catalog', (_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Cache-Control', 'no-store');
-    next();
+
+app.get('/api/library/search', (req: Request, res: Response) => {
+    const q = String(req.query.q || '').trim();
+    const limit = Math.max(1, Math.min(300, parseInt(String(req.query.limit || '120'), 10) || 120));
+    if (!q) {
+        return res.json({ categories: [], channels: [], total: 0 });
+    }
+    const taxonomy = getTaxonomyService();
+    const qLower = q.toLowerCase();
+    const matchingCategories = taxonomy.getCategories({ includeUnclassified: true }).filter(c =>
+        c.name.toLowerCase().includes(qLower) || c.nameAr.toLowerCase().includes(qLower) || c.slug.includes(qLower)
+    );
+    const channels = taxonomy.searchAllChannels(q, limit).map(ch => ({
+        id: ch.id,
+        name: ch.name,
+        quality: ch.quality,
+        brandName: ch.brandName || null,
+        categories: ch.categories,
+        logo: ch.logo || ch.poster || null,
+    }));
+    res.json({
+        categories: matchingCategories,
+        channels,
+        total: channels.length,
+    });
 });
-app.use('/cfg-:cfg/stream', (req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Cache-Control', 'no-store');
-    next();
+
+app.get('/api/library/report', (_req: Request, res: Response) => {
+    res.json(getTaxonomyService().buildTaxonomyReport());
 });
-// Explicit meta handlers to ensure CORS/Cache correctness
-app.use('/meta', (_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cache-Control', 'no-store');
-    next();
-});
-app.use('/:cfg/meta', (_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cache-Control', 'no-store');
-    next();
-});
-app.use('/cfg-:cfg/meta', (_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cache-Control', 'no-store');
-    next();
-});
-// Capture client IP for subsequent SDK stream handler (helps when req passed to handler lacks proxy info)
-app.use((req: Request, _res: Response, next: NextFunction) => {
+
+app.post('/api/clients', async (req: Request, res: Response) => {
     try {
-        if (req.method === 'GET' && /\/stream\//.test(req.url)) {
-            const ip = getClientIpFromReq(req as any);
-            // Extract id tail from URL, e.g., /stream/tv/<id>.json or /cfg-xxx/stream/tv/<id>.json
-            const m = req.url.match(/\/stream\/tv\/([^/?#]+)\.json/i);
-            const rawId = m ? decodeURIComponent(m[1]) : null;
-            const cleanId = rawId ? rawId.replace(/:epg:.*$/, '') : null;
-            if (ip && rawId) {
-                lastIpByStreamId.set(rawId, { ip, ts: Date.now() });
-                if (cleanId && cleanId !== rawId) lastIpByStreamId.set(cleanId, { ip, ts: Date.now() });
-            }
-            // Capture cfg segment and MediaFlow cfg (mfu/mfp) if present in cfg path for this stream id
-            if (rawId) {
-                try {
-                    const cm = req.url.match(/\/cfg-([^/]+)/i);
-                    const cfgSeg = cm?.[1] || '';
-                    if (cfgSeg) {
-                        lastCfgByStreamId.set(rawId, { cfg: cfgSeg, ts: Date.now() });
-                        if (cleanId && cleanId !== rawId) lastCfgByStreamId.set(cleanId, { cfg: cfgSeg, ts: Date.now() });
-                    }
-                    const mfu = cfgSeg.match(/(?:^|-)mfu_([A-Za-z0-9_-]+?)(?=-mfp_|$)/);
-                    const mfp = cfgSeg.match(/(?:^|-)mfp_([A-Za-z0-9_-]+?)(?=$)/);
-                    const mfUrl = mfu && mfu[1] ? sanitizeBaseUrl(fromB64UrlSafe(mfu[1])) : '';
-                    const mfPsw = mfp && mfp[1] ? fromB64UrlSafe(mfp[1]) : '';
-                    if (mfUrl && mfPsw) {
-                        lastMfByStreamId.set(rawId, { url: mfUrl, psw: mfPsw, ts: Date.now() });
-                        if (cleanId && cleanId !== rawId) lastMfByStreamId.set(cleanId, { url: mfUrl, psw: mfPsw, ts: Date.now() });
-                    }
-                } catch { }
-            }
+        const body = req.body || {};
+        const taxonomy = getTaxonomyService();
+        const rawIds: string[] = Array.isArray(body.selectedChannels) ? body.selectedChannels.filter((x: unknown) => typeof x === 'string') : [];
+        const validChannels = taxonomy.resolveSelectedChannels(rawIds).map(ch => ch.id);
+        if (validChannels.length === 0) {
+            return res.status(400).json({ error: 'no-channels-selected', message: 'Please select at least one valid channel.' });
         }
-    } catch { }
-    next();
+
+        const proxyMode = body.proxyMode === 'easyproxy' || body.proxyMode === 'mediaflow' ? body.proxyMode : 'none';
+        const proxyUrl = typeof body.proxyUrl === 'string' ? sanitizeBaseUrl(body.proxyUrl) : '';
+        if (proxyMode !== 'none' && proxyUrl && !/^https?:\/\//i.test(proxyUrl)) {
+            return res.status(400).json({ error: 'invalid-proxy-url', message: 'Proxy URL must start with http:// or https://' });
+        }
+
+        const store = getConfigStore();
+        const created = await store.createClient({
+            selectedChannels: validChannels,
+            selectedCategories: Array.isArray(body.selectedCategories) ? body.selectedCategories.filter((x: unknown) => typeof x === 'string') : [],
+            homeCatalogs: Boolean(body.homeCatalogs),
+            proxyMode,
+            proxyUrl,
+            proxyPassword: typeof body.proxyPassword === 'string' ? body.proxyPassword : '',
+            showClean: Boolean(body.showClean),
+        });
+
+        const host = requestContext.getStore()?.host || lastRequestHost || `http://localhost:${port}`;
+        return res.status(201).json({
+            clientId: created.clientId,
+            editToken: created.editToken,
+            config: created.config,
+            summary: buildClientSummary(created.config),
+            manifestUrl: `${host}/c/${created.clientId}/manifest.json`,
+            configureUrl: `${host}/c/${created.clientId}/configure`,
+            storage: store.getStorageInfo(),
+        });
+    } catch (err: any) {
+        console.error('[SONIX][API] createClient failed:', err?.message || err);
+        return res.status(500).json({ error: 'storage-save-failed', message: 'Failed to persist client library configuration.' });
+    }
 });
 
+app.get('/api/clients/:clientId', async (req: Request, res: Response) => {
+    try {
+        const clientId = String(req.params.clientId || '').trim();
+        const token = extractEditToken(req);
+        if (!token) {
+            return res.status(401).json({ error: 'missing-edit-token' });
+        }
+        const store = getConfigStore();
+        const config = await store.getClientAuthorized(clientId, token);
+        if (!config) {
+            return res.status(404).json({ error: 'client-not-found' });
+        }
+        const host = requestContext.getStore()?.host || lastRequestHost || `http://localhost:${port}`;
+        return res.json({
+            config,
+            summary: buildClientSummary(config),
+            manifestUrl: `${host}/c/${clientId}/manifest.json`,
+            configureUrl: `${host}/c/${clientId}/configure`,
+            storage: store.getStorageInfo(),
+        });
+    } catch (err: any) {
+        if (err instanceof UnauthorizedClientError) {
+            return res.status(403).json({ error: 'invalid-edit-token' });
+        }
+        console.error('[SONIX][API] getClient failed:', err?.message || err);
+        return res.status(500).json({ error: 'storage-read-failed' });
+    }
+});
 
-app.get('/', (_req: Request, res: Response) => {
-    res.setHeader('content-type', 'text/html; charset=utf-8');
+app.put('/api/clients/:clientId', async (req: Request, res: Response) => {
     try {
-        const filePath = path.join(__dirname, 'landing.html');
+        const clientId = String(req.params.clientId || '').trim();
+        const token = extractEditToken(req);
+        if (!token) {
+            return res.status(401).json({ error: 'missing-edit-token' });
+        }
+        const body = req.body || {};
+        const taxonomy = getTaxonomyService();
+        const rawIds: string[] = Array.isArray(body.selectedChannels) ? body.selectedChannels.filter((x: unknown) => typeof x === 'string') : [];
+        const validChannels = taxonomy.resolveSelectedChannels(rawIds).map(ch => ch.id);
+        if (validChannels.length === 0) {
+            return res.status(400).json({ error: 'no-channels-selected', message: 'Please select at least one valid channel.' });
+        }
+
+        const proxyMode = body.proxyMode === 'easyproxy' || body.proxyMode === 'mediaflow' ? body.proxyMode : 'none';
+        const proxyUrl = typeof body.proxyUrl === 'string' ? sanitizeBaseUrl(body.proxyUrl) : '';
+        if (proxyMode !== 'none' && proxyUrl && !/^https?:\/\//i.test(proxyUrl)) {
+            return res.status(400).json({ error: 'invalid-proxy-url', message: 'Proxy URL must start with http:// or https://' });
+        }
+
+        const store = getConfigStore();
+        const updated = await store.updateClient(clientId, token, {
+            selectedChannels: validChannels,
+            selectedCategories: Array.isArray(body.selectedCategories) ? body.selectedCategories.filter((x: unknown) => typeof x === 'string') : [],
+            homeCatalogs: Boolean(body.homeCatalogs),
+            proxyMode,
+            proxyUrl,
+            proxyPassword: typeof body.proxyPassword === 'string' ? body.proxyPassword : '',
+            keepExistingProxyPassword: body.keepExistingProxyPassword !== false,
+            showClean: Boolean(body.showClean),
+        });
+        if (!updated) {
+            return res.status(404).json({ error: 'client-not-found' });
+        }
+        const host = requestContext.getStore()?.host || lastRequestHost || `http://localhost:${port}`;
+        return res.json({
+            clientId,
+            config: updated,
+            summary: buildClientSummary(updated),
+            manifestUrl: `${host}/c/${clientId}/manifest.json`,
+            configureUrl: `${host}/c/${clientId}/configure`,
+            storage: store.getStorageInfo(),
+        });
+    } catch (err: any) {
+        if (err instanceof UnauthorizedClientError) {
+            return res.status(403).json({ error: 'invalid-edit-token' });
+        }
+        console.error('[SONIX][API] updateClient failed:', err?.message || err);
+        return res.status(500).json({ error: 'storage-update-failed' });
+    }
+});
+
+app.delete('/api/clients/:clientId', async (req: Request, res: Response) => {
+    try {
+        const clientId = String(req.params.clientId || '').trim();
+        const token = extractEditToken(req);
+        if (!token) {
+            return res.status(401).json({ error: 'missing-edit-token' });
+        }
+        const deleted = await getConfigStore().deleteClient(clientId, token);
+        if (!deleted) {
+            return res.status(404).json({ error: 'client-not-found' });
+        }
+        return res.json({ ok: true, clientId });
+    } catch (err: any) {
+        if (err instanceof UnauthorizedClientError) {
+            return res.status(403).json({ error: 'invalid-edit-token' });
+        }
+        return res.status(500).json({ error: 'storage-delete-failed' });
+    }
+});
+
+// --- Client-Scoped Stremio Endpoints (/c/:clientId/*) ---
+
+app.get('/c/:clientId/configure', (_req: Request, res: Response) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+        const filePath = resolveLandingHtmlPath();
+        res.send(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+        res.send('<h1>Sonix Addons</h1><p>Manifest: /manifest.json</p>');
+    }
+});
+
+app.get('/c/:clientId/manifest.json', async (req: Request, res: Response) => {
+    try {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+
+        const clientId = String(req.params.clientId || '').trim();
+        const clientCfg = await getConfigStore().getClientForRuntime(clientId);
+        if (!clientCfg) {
+            return res.status(404).json({ error: 'client-not-found' });
+        }
+
+        const taxonomy = getTaxonomyService();
+        const groups = taxonomy.groupClientChannelsByCategory(clientCfg.selectedChannels, clientCfg.selectedCategories);
+        const hasItalian = groups.some(g => g.channels.some(ch => ch.countryId === EPG_COUNTRY_ID));
+
+        const catalogs = groups.map(g => {
+            const groupHasIt = g.channels.some(ch => ch.countryId === EPG_COUNTRY_ID);
+            const extra: any[] = [
+                { name: 'search', isRequired: false },
+                { name: 'skip', isRequired: false },
+                ...(groupHasIt ? [{ name: 'date', isRequired: false }] : []),
+            ];
+            return {
+                id: `sonix_cat_${g.category.slug}`,
+                type: 'tv' as const,
+                name: g.category.name,
+                extra,
+            };
+        });
+
+        const totalSelected = new Set(groups.flatMap(g => g.channels.map(c => c.id))).size;
+        const isEmpty = catalogs.length === 0;
+
+        return res.json({
+            ...manifest,
+            description: isEmpty
+                ? SONIX_EMPTY_DESCRIPTION
+                : `مكتبة SONIX المخصصة — تحتوي على ${totalSelected} قناة ضمن ${catalogs.length} تصنيف.`,
+            catalogs,
+            behaviorHints: {
+                configurable: true,
+                configurationRequired: isEmpty,
+                epgProvider: hasItalian,
+            },
+        });
+    } catch (err: any) {
+        console.error('[SONIX][MANIFEST] Client manifest error:', err?.message || err);
+        return res.status(500).json({ error: 'manifest-build-failed' });
+    }
+});
+
+app.use('/c/:clientId', async (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const clientId = String(req.params.clientId || '').trim();
+    if (!clientId) return res.status(404).json({ error: 'client-not-found' });
+
+    // Capture client IP for stream resolution
+    if (req.method === 'GET' && /\/stream\//.test(req.url)) {
+        const ip = getClientIpFromReq(req as any);
+        const m = req.url.match(/\/stream\/tv\/([^/?#]+)\.json/i);
+        const rawId = m ? decodeURIComponent(m[1]) : null;
+        const cleanId = rawId ? rawId.replace(/:epg:.*$/, '') : null;
+        if (ip && rawId) {
+            lastIpByStreamId.set(rawId, { ip, ts: Date.now() });
+            if (cleanId && cleanId !== rawId) lastIpByStreamId.set(cleanId, { ip, ts: Date.now() });
+        }
+    }
+
+    try {
+        const clientConfig = await getConfigStore().getClientForRuntime(clientId);
+        if (!clientConfig) {
+            return res.status(404).json({ error: 'client-not-found' });
+        }
+        const cur = requestContext.getStore() || { host: lastRequestHost, url: req.originalUrl || req.url || '' };
+        return requestContext.run({ ...cur, clientId, clientConfig }, () => {
+            next();
+        });
+    } catch (err: any) {
+        console.error('[SONIX][CLIENT_CTX] Error:', err?.message || err);
+        return res.status(500).json({ error: 'client-context-failed' });
+    }
+});
+
+function resolveLandingHtmlPath(): string {
+    const candidates = [
+        path.join(__dirname, 'landing.html'),
+        path.resolve(__dirname, '../public/landing.html'),
+        path.resolve(process.cwd(), 'public/landing.html'),
+    ];
+    for (const p of candidates) {
+        if (fs.existsSync(p)) return p;
+    }
+    return candidates[0];
+}
+
+app.get(['/', '/configure', '/landing.html'], (_req: Request, res: Response) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+        const filePath = resolveLandingHtmlPath();
         const html = fs.readFileSync(filePath, 'utf8');
         res.send(html);
     } catch {
-        res.send('<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
-    }
-});
-// Stremio configuration gear should open a configure page; serve the same landing UI
-app.get('/configure', (req: Request, res: Response) => {
-    res.setHeader('content-type', 'text/html; charset=utf-8');
-    try {
-        const filePath = path.join(__dirname, 'landing.html');
-        const html = fs.readFileSync(filePath, 'utf8');
-        res.send(html);
-    } catch {
-        res.send('<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
-    }
-});
-// Compatibility: support '/configure/:cfg' and '/:cfg/configure' styles by redirecting to query-based configure
-app.get('/configure/:cfg', (req: Request, res: Response) => {
-    try {
-        const cfg = String(req.params.cfg || '');
-        // Pass through as '?cfg=...'
-        return res.redirect(`/configure?cfg=${encodeURIComponent(cfg)}`);
-    } catch {
-        return res.redirect('/configure');
-    }
-});
-app.get('/:cfg/configure', (req: Request, res: Response) => {
-    res.setHeader('content-type', 'text/html; charset=utf-8');
-    try {
-        const cfg = String(req.params.cfg || '');
-        // Redirect to the canonical configure with query so landing can read it (future use)
-        return res.redirect(`/configure?cfg=${encodeURIComponent(cfg)}`);
-    } catch {
-        res.redirect('/configure');
-    }
-});
-app.get('/cfg-:cfg/configure', (_req: Request, res: Response) => {
-    res.setHeader('content-type', 'text/html; charset=utf-8');
-    try {
-        const filePath = path.join(__dirname, 'landing.html');
-        const html = fs.readFileSync(filePath, 'utf8');
-        res.send(html);
-    } catch {
-        res.send('<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
+        res.send('<h1>Sonix Addons</h1><p>Manifest: /manifest.json</p>');
     }
 });
 // Serve fallback poster/logo if present in dist
@@ -2735,29 +2703,37 @@ app.get('/epg/lookup', (req: Request, res: Response) => {
         res.status(500).json({ error: 'lookup-failed' });
     }
 });
-// Debug HTTP request logger (helps confirm if Stremio is hitting /stream)
+// Debug HTTP request logger (helps confirm Stremio catalog/stream traffic without logging secrets)
 app.use((req: Request, _res: Response, next: NextFunction) => {
     if (process.env.VAVOO_DEBUG !== '0') {
-        try { console.log('[VAVOO] HTTP', req.method, req.url); } catch { }
+        try { console.log('[SONIX] HTTP', req.method, req.url); } catch { }
     }
     next();
 });
-// Mount router at root and under the path-based config prefix so Stremio follows the same base
+// Mount SDK router at /c/:clientId (per-client configured scope) and root (returns empty catalogs)
+app.use('/c/:clientId', router);
 app.use(router);
-app.use('/:cfg', router);
-app.use('/cfg-:cfg', router);
 
 // Global error handler to ensure CORS headers are always present even on crash
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('[VAVOO] Express error:', err);
+    console.error('[SONIX] Express error:', err);
     if (!res.headersSent) {
-        res.setHeader('Access-Control-Allow-Origin', '*');
         const msg = String(err instanceof Error ? err.message : err);
         res.status(500).json({ error: 'internal-error', details: msg });
     }
 });
 
-const port = Number(process.env.PORT || 7019);
+const port = Number(process.env.PORT || 3000);
+// Initialize ConfigStore and pre-warm Taxonomy at startup
+getConfigStore().init().catch((err: any) => {
+    console.error('[SONIX][STORAGE] Startup initialization error:', err?.message || err);
+});
+try {
+    const taxReport = getTaxonomyService().buildTaxonomyReport();
+    vdbg('Taxonomy initialized:', { unique: taxReport.totalUniqueChannels, categories: taxReport.categories.length, coverage: taxReport.classificationCoveragePct + '%' });
+} catch (err: any) {
+    console.error('[SONIX][TAXONOMY] Startup initialization error:', err?.message || err);
+}
 // Initialize cache from disk, then schedule a daily refresh at 02:00 Europe/Rome
 currentCache = readCacheFromDisk();
 if (currentCache.updatedAt) {
@@ -3006,6 +2982,7 @@ async function refreshDailyCache() {
                 if (slim.length > 0 && !isTruncated) {
                     countries[c.id] = slim;
                     writeCountryCatalogToDisk(c.id, { updatedAt: Date.now(), items: slim });
+                    try { getTaxonomyService().mergeRuntimeCountryChannels(c.id, slim); } catch { }
                     if ((globalThis as any).__vavooMetasCache) {
                         delete (globalThis as any).__vavooMetasCache[c.id];
                     }
@@ -3061,5 +3038,5 @@ export { app, router, builder };
 // Only start listening when executed directly (not when required as a module)
 // This prevents EADDRINUSE when running `node -e "require('./dist/addon.js')"`
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) {
-    app.listen(port, '0.0.0.0', () => console.log(`VAVOO Clean addon on http://localhost:${port}/manifest.json`));
+    app.listen(port, '0.0.0.0', () => console.log(`Sonix Addons running on http://0.0.0.0:${port}/manifest.json`));
 }
