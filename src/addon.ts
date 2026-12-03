@@ -1376,10 +1376,10 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
 const manifest: Manifest = {
     id: 'org.stremio.vavoo.clean',
     version: '5.1.0',
-    name: 'TvVoo | ElfHosted',
+    name: 'Sonix Addons',
     description: "Stremio addon that lists VAVOO TV channels and resolves clean HLS using the viewer's IP.",
     background: 'https://raw.githubusercontent.com/qwertyuiop8899/StreamViX/refs/heads/main/public/backround.png',
-    logo: 'https://i.imgur.com/miRBJ2B.png',
+    logo: 'https://raw.githubusercontent.com/kyanik010/New-sonix/Back9/app/src/main/res/drawable-nodpi/liquid_logo_horizontal.png',
     types: ['tv'],
     // Explicitly include both 'vavoo' and 'vavoo_' so clients that match prefixes strictly will route streams here
     idPrefixes: ['vavoo', 'vavoo_'],
