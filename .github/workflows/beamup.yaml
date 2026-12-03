@@ -29,10 +29,10 @@ jobs:
           set -euo pipefail
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          printf '%s\\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
           ssh-keyscan -H "$BEAMUP_HOST" >> ~/.ssh/known_hosts
-          USER_HASHED="$(printf '%s\\n' "$USERNAME_GITHUB" | tr '[:upper:]' '[:lower:]' | shasum -a 256 | cut -c1-12)"
+          USER_HASHED="$(printf '%s\n' "$USERNAME_GITHUB" | tr '[:upper:]' '[:lower:]' | shasum -a 256 | cut -c1-12)"
           ssh -i ~/.ssh/id_rsa -o IdentitiesOnly=yes "dokku@$BEAMUP_HOST" apps:unlock "$USER_HASHED/$PROJECT_NAME"
           rm -f ~/.ssh/id_rsa
 
