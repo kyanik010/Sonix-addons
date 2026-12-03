@@ -19,4 +19,4 @@ jobs:
           ssh_private_key: ${{ secrets.SSH_PRIVATE_KEY }}
           username_github: "kyanik010"
           beamup_host: "a.baby-beamup.club"
-          project_name: "sonix-addons"
+          project_name: "sonix-addons-docker"
