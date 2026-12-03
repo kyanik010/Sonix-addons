@@ -254,8 +254,8 @@ footer p{margin:0 0 8px;max-width:68ch}
   <div class="wrap">
     <details class="partner">
       <summary>
-        <span class="tag">Hosting partner</span>
-        <span>Infrastructure donated by <b>ElfHosted</b>، بإدارة <b>Hayduk</b> . هل تريد نسخة خاصة بك؟</span>
+        <span class="tag">شريك الاستضافة</span>
+        <span>البنية التحتية مقدمة من <b>ElfHosted</b>، بإدارة <b>Hayduk</b> . هل تريد نسخة خاصة بك؟</span>
         <span class="chev" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></span>
       </summary>
       <div class="partner-body">
@@ -274,7 +274,7 @@ footer p{margin:0 0 8px;max-width:68ch}
       <div>
         <div class="onair"><i></i>15 دولة متاحة</div>
         <h1>قنوات تلفزيونية مباشرة، مرتبة حسب الدولة، داخل Stremio.</h1>
-        <p>Pick the countries you want and install. Channels come from Vavoo. Without a MediaFlow or Easyالبروكسي the stream token lasts 30–60 minutes, so reload the channel if it stops.</p>
+        <p>اختر الدول التي تريدها ثم ثبّت الإضافة. تأتي القنوات من Vavoo. من دون MediaFlow أو EasyProxy، تنتهي صلاحية رمز البث بعد 30 إلى 60 دقيقة؛ لذلك أعد تحميل القناة إذا توقف البث.</p>
         <div class="hero-actions">
           <a class="btn" href="#countries">
             اختر الدول
@@ -321,16 +321,16 @@ footer p{margin:0 0 8px;max-width:68ch}
           </div>
         </article>
 
-        <article class="step" id="stepالبروكسي">
+        <article class="step" id="stepProxy">
           <div class="step-head">
             <div class="num">3</div>
             <div>
               <h2>البروكسي <span style="color:var(--muted);font-weight:500;font-size:15px">اختياري</span></h2>
-              <p>Route streams through your MediaFlow or Easyالبروكسي to stop freezes.</p>
+              <p>مرّر روابط البث عبر MediaFlow أو EasyProxy للمساعدة في تقليل التقطيع.</p>
             </div>
           </div>
           <div class="field">
-            <label for="proxyUrl">البروكسي URL</label>
+            <label for="proxyUrl">رابط البروكسي</label>
             <input id="proxyUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://your-proxy.example.com">
           </div>
           <div class="field">
@@ -339,10 +339,10 @@ footer p{margin:0 0 8px;max-width:68ch}
           </div>
           <div class="reveal" id="proxyExtra">
             <div>
-              <div style="font-size:13px;font-weight:600">البروكسي type</div>
+              <div style="font-size:13px;font-weight:600">نوع البروكسي</div>
               <div class="seg" id="seg" data-v="easy">
                 <span class="pill"></span>
-                <button type="button" id="ptEasy" aria-pressed="true">Easyالبروكسي</button>
+                <button type="button" id="ptEasy" aria-pressed="true">EasyProxy</button>
                 <button type="button" id="ptMflow" aria-pressed="false">MediaFlow</button>
               </div>
               <div class="row" style="border-top:0;padding-top:0">
@@ -353,7 +353,7 @@ footer p{margin:0 0 8px;max-width:68ch}
           </div>
           <div class="legend">
             <div class="lg"><i style="background:var(--brand)"></i><div><b>مباشر</b> هو الرابط الذي يتم استخراجه عبر واجهة Vavoo، ويُستخدم افتراضياً عند عدم ضبط بروكسي.</div></div>
-            <div class="lg"><i style="background:var(--easy)"></i><div><b>عبر البروكسي</b> streams go through your MediaFlow or Easyالبروكسي, using the URL and اختياري password above.</div></div>
+            <div class="lg"><i style="background:var(--easy)"></i><div><b>عبر البروكسي</b> streams go through your MediaFlow or EasyProxy, using the URL and اختياري password above.</div></div>
           </div>
         </article>
       </div>
@@ -365,8 +365,8 @@ footer p{margin:0 0 8px;max-width:68ch}
           <div class="sel" id="selChips"></div>
           <dl class="facts">
             <div><dt>قسم الصفحة الرئيسية</dt><dd id="fHome">متوقف</dd></div>
-            <div><dt>روابط البث</dt><dd id="fروابط البث">مباشر</dd></div>
-            <div><dt>البروكسي</dt><dd id="fالبروكسي">متوقف</dd></div>
+            <div><dt>روابط البث</dt><dd id="fStreams">مباشر</dd></div>
+            <div><dt>البروكسي</dt><dd id="fProxy">متوقف</dd></div>
           </dl>
           <div class="murl-label"><span>رابط Manifest</span></div>
           <code class="murl" id="murl"></code>
@@ -377,7 +377,7 @@ footer p{margin:0 0 8px;max-width:68ch}
             </a>
             <div class="two">
               <button class="btn sec" id="copy" disabled>نسخ الرابط</button>
-              <a class="btn sec" id="webتثبيت" target="_blank" rel="noopener" aria-disabled="true">Stremio Web</a>
+              <a class="btn sec" id="webInstall" target="_blank" rel="noopener" aria-disabled="true">Stremio Web</a>
             </div>
           </div>
           <p class="note">إذا لم يفتح الزر التطبيق، انسخ رابط Manifest والصقه في خانة البحث عن الإضافات داخل Stremio.</p>
@@ -390,7 +390,7 @@ footer p{margin:0 0 8px;max-width:68ch}
 <div class="dock" id="dock" aria-hidden="true">
   <span id="dockTxt">لم يتم اختيار أي دولة</span>
   <a class="btn sec" href="#ticket" tabindex="-1">مراجعة</a>
-  <a class="btn" id="dockتثبيت" tabindex="-1">تثبيت</a>
+  <a class="btn" id="dockInstall" tabindex="-1">تثبيت</a>
 </div>
 
 <footer>
@@ -496,16 +496,16 @@ footer p{margin:0 0 8px;max-width:68ch}
     const on = !!pUrl;
 
     $('murl').textContent = m;
-    const install = $('install'), web = $('webتثبيت'), copy = $('copy'), dockتثبيت = $('dockتثبيت');
+    const install = $('install'), web = $('webInstall'), copy = $('copy'), dockInstall = $('dockInstall');
     const stremio = 'stremio://' + m.replace(/^https?:\/\//i, '');
     const webUrl = 'https://web.stremio.com/#/addons?addon=' + encodeURIComponent(m);
-    [install, dockتثبيت].forEach(a => { if (any) { a.href = stremio; a.removeAttribute('aria-disabled'); } else { a.removeAttribute('href'); a.setAttribute('aria-disabled','true'); } });
+    [install, dockInstall].forEach(a => { if (any) { a.href = stremio; a.removeAttribute('aria-disabled'); } else { a.removeAttribute('href'); a.setAttribute('aria-disabled','true'); } });
     if (any) { web.href = webUrl; web.removeAttribute('aria-disabled'); copy.disabled = false; }
     else { web.removeAttribute('href'); web.setAttribute('aria-disabled','true'); copy.disabled = true; }
 
-    $('ctyCount').textContent = any ? `${sel.length} of ${COUNTRIES.length} selected.` : 'اختر دولة واحدة على الأقل لإنشاء رابط الإضافة.';
+    $('ctyCount').textContent = any ? `تم اختيار ${sel.length} من ${COUNTRIES.length} دولة` : 'اختر دولة واحدة على الأقل لإنشاء رابط الإضافة.';
     $('countries').classList.toggle('done', any);
-    $('stepالبروكسي').classList.toggle('done', on);
+    $('stepProxy').classList.toggle('done', on);
     $('proxyExtra').classList.toggle('open', on);
 
     const chips = $('selChips');
@@ -525,9 +525,9 @@ footer p{margin:0 0 8px;max-width:68ch}
     }
 
     $('fHome').textContent = $('homeCatalogToggle').checked ? 'On' : 'متوقف';
-    const pxName = proxyType === 'mflow' ? 'MediaFlow' : 'Easyالبروكسي';
-    $('fالبروكسي').textContent = on ? pxName : 'متوقف';
-    $('fروابط البث').textContent = on ? (pxName + ($('cleanToggle').checked ? ' + مباشر' : '')) : 'مباشر';
+    const pxName = proxyType === 'mflow' ? 'MediaFlow' : 'EasyProxy';
+    $('fProxy').textContent = on ? pxName : 'متوقف';
+    $('fStreams').textContent = on ? (pxName + ($('cleanToggle').checked ? ' + مباشر' : '')) : 'مباشر';
 
     $('dockTxt').textContent = any ? `تم اختيار ${sel.length} ${sel.length === 1 ? 'دولة' : 'دول'}` : 'لم يتم اختيار أي دولة';
     window.__globeSelect && window.__globeSelect(sel);
