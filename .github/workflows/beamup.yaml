@@ -4,6 +4,11 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+# Serialize deployments to avoid BeamUp's temporary deploy lock.
+concurrency:
+  group: beamup-production-deploy
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
