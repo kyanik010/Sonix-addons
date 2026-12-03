@@ -18,6 +18,24 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Release stale BeamUp deploy lock
+        shell: bash
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          BEAMUP_HOST: a.baby-beamup.club
+          USERNAME_GITHUB: kyanik010
+          PROJECT_NAME: sonix-addons-docker
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H "$BEAMUP_HOST" >> ~/.ssh/known_hosts
+          USER_HASHED="$(printf '%s\\n' "$USERNAME_GITHUB" | tr '[:upper:]' '[:lower:]' | shasum -a 256 | cut -c1-12)"
+          ssh -i ~/.ssh/id_rsa -o IdentitiesOnly=yes "dokku@$BEAMUP_HOST" apps:unlock "$USER_HASHED/$PROJECT_NAME"
+          rm -f ~/.ssh/id_rsa
+
       - name: Deploy to Beamup
         uses: Stremio/beamup-deploy-action@v1.0.1
         with:
