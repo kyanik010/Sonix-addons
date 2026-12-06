@@ -65,6 +65,39 @@ const SUPPORTED_COUNTRIES = [
     { id: 'bg', name: 'Bulgaria', group: 'Bulgaria' },
 ];
 
+const COUNTRY_GROUP_ALIASES: Record<string, string[]> = {
+    it: ['Italy', 'Italia'],
+    uk: ['United Kingdom', 'UK', 'England', 'Great Britain'],
+    fr: ['France'],
+    de: ['Germany', 'Deutschland'],
+    pt: ['Portugal'],
+    es: ['Spain', 'España'],
+    al: ['Albania'],
+    tr: ['Turkey', 'Türkiye'],
+    nl: ['Nederland', 'Netherlands', 'Holland'],
+    ar: ['Arabia', 'Arabic', 'Saudi Arabia'],
+    bk: ['Balkans', 'Balkan'],
+    ru: ['Russia'],
+    ro: ['Romania'],
+    pl: ['Poland'],
+    bg: ['Bulgaria'],
+};
+
+function getCountryGroupCandidates(c: { id: string; group: string }): string[] {
+    const raw = [c.group, ...(COUNTRY_GROUP_ALIASES[c.id] || [])];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const g of raw) {
+        const trimmed = (g || '').trim();
+        if (!trimmed) continue;
+        const key = trimmed.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(trimmed);
+    }
+    return out;
+}
+
 const VAVOO_WORKER_URLS = (process.env.VAVOO_WORKER_URL || '').split(',').map((u: string) => u.trim()).filter(Boolean);
 const DEFAULT_VAVOO_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36';
 const VAVOO_API_UA = 'okhttp/4.11.0';
@@ -781,15 +814,76 @@ async function getLive2Index(): Promise<any[]> {
     })();
     try { return await live2Inflight; } finally { live2Inflight = null; }
 }
+const CATALOG_API_COOLDOWN_MS = 5 * 60 * 1000;
+let catalogApiCooldownUntil = 0;
+
+async function fetchCountryItemsFromLive2(c: { id: string; group: string }): Promise<any[]> {
+    const groupSet = new Set(getCountryGroupCandidates(c).map(g => g.trim().toLowerCase()));
+    const idx = await getLive2Index();
+    return idx
+        .filter((it: any) => groupSet.has(String(it?.group || '').trim().toLowerCase()))
+        .map((it: any) => {
+            const rawUrl = String(it?.url || '');
+            const m = rawUrl.match(/\/live2\/play3\/(\d+)/);
+            const playUrl = m ? `https://vavoo.to/vavoo-iptv/play/${m[1]}000000000000` : rawUrl;
+            return playUrl ? { name: String(it?.name || 'Unknown'), url: playUrl } : null;
+        })
+        .filter(Boolean);
+}
+
+function hasAnyCatalogEvidence(): boolean {
+    if (Object.values(currentCache.countries).some(arr => Array.isArray(arr) && arr.length > 0)) return true;
+    if (live2Cache && Array.isArray(live2Cache.items) && live2Cache.items.length > 0) return true;
+    return SUPPORTED_COUNTRIES.some(c => {
+        const disk = readCountryCatalogFromDisk(c.id);
+        return !!(disk && Array.isArray(disk.items) && disk.items.length > 0);
+    });
+}
+
+function countryHasActualChannels(cid: string): boolean {
+    const mem = currentCache.countries[cid];
+    if (Array.isArray(mem) && mem.length > 0) return true;
+    const disk = readCountryCatalogFromDisk(cid);
+    if (disk && Array.isArray(disk.items) && disk.items.length > 0) {
+        currentCache.countries[cid] = disk.items;
+        return true;
+    }
+    if (live2Cache && Array.isArray(live2Cache.items) && live2Cache.items.length > 0) {
+        const c = SUPPORTED_COUNTRIES.find(x => x.id === cid);
+        if (c) {
+            const groupSet = new Set(getCountryGroupCandidates(c).map(g => g.trim().toLowerCase()));
+            if (live2Cache.items.some((it: any) => groupSet.has(String(it?.group || '').trim().toLowerCase()))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+let bootReadyPromise: Promise<void> | null = null;
+async function ensureInitialCatalogsReady(): Promise<void> {
+    if (hasAnyCatalogEvidence()) return;
+    if (!bootReadyPromise) {
+        bootReadyPromise = (async () => {
+            try {
+                await Promise.race([getLive2Index(), sleep(4500)]);
+            } catch { }
+        })().finally(() => {
+            bootReadyPromise = null;
+        });
+    }
+    await bootReadyPromise;
+}
+
 async function play3UrlsFor(cid: string, baseName: string): Promise<string[]> {
     const c = SUPPORTED_COUNTRIES.find(x => x.id === cid);
     if (!c) return [];
-    const groups = [c.group, ...(c.id === 'nl' ? ['Netherlands', 'Holland'] : [])];
+    const groupSet = new Set(getCountryGroupCandidates(c).map(g => g.trim().toLowerCase()));
     const key = cleanupChannelName(baseName).toUpperCase();
     const out: string[] = [];
     for (const it of await getLive2Index()) {
         const url = String(it?.url || '');
-        if (!/\/live2\/play3\//.test(url) || !groups.includes(String(it?.group || ''))) continue;
+        if (!/\/live2\/play3\//.test(url) || !groupSet.has(String(it?.group || '').trim().toLowerCase())) continue;
         if (cleanupChannelName(String(it?.name || '')).toUpperCase() === key && !out.includes(url)) out.push(url);
     }
     return out;
@@ -813,40 +907,40 @@ async function getOrFetchCountryCatalog(cid: string): Promise<any[]> {
         // 3) Fetch on demand
         const c = SUPPORTED_COUNTRIES.find(x => x.id === cid);
         if (!c) return [];
-        let sig = await getVavooSignature(null);
-        if (!sig) return [];
         vdbg('CATALOG FETCH start', { cid });
         inflightCatalogFetch[cid] = withCatalogFetchSlot(async () => {
-            const groupCandidates = [c.group, ...(c.id === 'nl' ? ['Netherlands', 'Holland'] : [])];
+            const groupCandidates = getCountryGroupCandidates(c);
             let items: any[] = [];
-            for (const g of groupCandidates) {
-                try {
-                    const res = await vavooCatalog(g, sig);
-                    if (res && res.length) { items = res; break; }
-                } catch { }
-            }
-            if (!items || !items.length) {
-                try {
-                    const freshSig = await getVavooSignature(null);
-                    if (freshSig) {
-                        sig = freshSig;
-                        const res = await vavooCatalog(c.group, freshSig);
-                        if (res && res.length) items = res;
+            if (Date.now() >= catalogApiCooldownUntil) {
+                let sig = await getVavooSignature(null).catch(() => null);
+                if (sig) {
+                    for (const g of groupCandidates) {
+                        if (Date.now() < catalogApiCooldownUntil) break;
+                        try {
+                            const res = await vavooCatalog(g, sig);
+                            if (res && res.length) { items = res; break; }
+                        } catch { }
                     }
-                } catch { }
+                    if ((!items || !items.length) && Date.now() >= catalogApiCooldownUntil) {
+                        try {
+                            const freshSig = await getVavooSignature(null).catch(() => null);
+                            if (freshSig) {
+                                sig = freshSig;
+                                for (const g of groupCandidates) {
+                                    if (Date.now() < catalogApiCooldownUntil) break;
+                                    const res = await vavooCatalog(g, freshSig);
+                                    if (res && res.length) { items = res; break; }
+                                }
+                            }
+                        } catch { }
+                    }
+                }
             }
             if (!items || !items.length) {
                 vdbg('CATALOG FETCH empty or failed', { cid });
                 if (currentCache.countries[cid]?.length) return currentCache.countries[cid];
                 // Catalog down: rebuild from live2; padded ids resolve like regular vavoo-iptv/play links
-                const groups = [c.group, ...(c.id === 'nl' ? ['Netherlands', 'Holland'] : [])];
-                const fb = (await getLive2Index())
-                    .filter((it: any) => groups.includes(String(it?.group || '')))
-                    .map((it: any) => {
-                        const m = String(it?.url || '').match(/\/live2\/play3\/(\d+)/);
-                        return m ? { name: String(it?.name || 'Unknown'), url: `https://vavoo.to/vavoo-iptv/play/${m[1]}000000000000` } : null;
-                    })
-                    .filter(Boolean);
+                const fb = await fetchCountryItemsFromLive2(c);
                 if (!fb.length) return [];
                 console.log(`[CATALOG] ${cid}: catalog down, using live2 index (${fb.length} items)`);
                 items = fb;
@@ -1054,6 +1148,7 @@ function buildTsFallbackUrl(vavooPlayUrl: string, tsSig: string): string | null 
 }
 
 async function vavooCatalog(group: string, signature: string): Promise<any[] | null> {
+    if (Date.now() < catalogApiCooldownUntil) return null;
     const headers: any = {
         'user-agent': VAVOO_API_UA,
         'accept': 'application/json',
@@ -1072,10 +1167,11 @@ async function vavooCatalog(group: string, signature: string): Promise<any[] | n
         const body = { language: 'de', region: 'AT', catalogId: 'iptv', id: 'iptv', adult: false, search: '', sort: 'name', filter: { group }, cursor, clientVersion: '3.1.0' };
         let success = false;
         let lastErr = '';
-        for (let attempt = 0; attempt < 3; attempt++) {
+        let server5xx = false;
+        for (let attempt = 0; attempt < 2; attempt++) {
             if (attempt > 0) {
-                console.warn(`[CATALOG] Retrying page ${page} for group ${group} (cursor: ${cursor}) in 2s (attempt ${attempt + 1}/3)...`);
-                await sleep(2000);
+                console.warn(`[CATALOG] Retrying page ${page} for group ${group} (cursor: ${cursor}) in 400ms (attempt ${attempt + 1}/2)...`);
+                await sleep(400);
             }
             try {
                 const res = await fetch('https://vavoo.to/mediahubmx-catalog.json', {
@@ -1083,10 +1179,11 @@ async function vavooCatalog(group: string, signature: string): Promise<any[] | n
                     headers,
                     body: JSON.stringify(body),
                     agent: getAgent('https://vavoo.to/mediahubmx-catalog.json'),
-                    timeout: 12000
+                    timeout: 6000
                 } as any);
                 if (!res.ok) {
                     lastErr = `HTTP ${res.status}`;
+                    server5xx = res.status >= 500;
                     console.warn(`[CATALOG] vavooCatalog response not ok for group ${group} (page ${page}, attempt ${attempt + 1}): ${lastErr}`);
                     continue;
                 }
@@ -1094,6 +1191,7 @@ async function vavooCatalog(group: string, signature: string): Promise<any[] | n
                 out.push(...(j?.items || []));
                 cursor = j?.nextCursor;
                 success = true;
+                catalogApiCooldownUntil = 0;
                 break;
             } catch (fetchErr: any) {
                 lastErr = fetchErr?.message || String(fetchErr);
@@ -1101,6 +1199,9 @@ async function vavooCatalog(group: string, signature: string): Promise<any[] | n
             }
         }
         if (!success) {
+            if (server5xx && page === 1) {
+                catalogApiCooldownUntil = Date.now() + CATALOG_API_COOLDOWN_MS;
+            }
             console.error(`[CATALOG] vavooCatalog failed to fetch page ${page} for group ${group} after retries: ${lastErr}`);
             // Incomplete pagination: return null so callers preserve the existing complete cache
             return null;
@@ -2451,12 +2552,13 @@ app.get(['/live/manifest.m3u8', '/:cfg/live/manifest.m3u8', '/cfg-:cfg/live/mani
     }
 });
 
-app.get(['/cfg-:cfg/free/manifest.json', '/cfg-:cfg/force/manifest.json', '/cfg-:cfg/manifest.json'], (req: Request, res: Response) => {
+app.get(['/cfg-:cfg/free/manifest.json', '/cfg-:cfg/force/manifest.json', '/cfg-:cfg/manifest.json'], async (req: Request, res: Response) => {
     try {
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
+        await ensureInitialCatalogsReady();
         const raw = String(req.params.cfg || '');
         // Split include/exclude by "-ex-" delimiter (case-insensitive)
         const [incPart, excPart] = raw.split(/-ex-/i);
@@ -2476,7 +2578,10 @@ app.get(['/cfg-:cfg/free/manifest.json', '/cfg-:cfg/force/manifest.json', '/cfg-
         const validIds = new Set(SUPPORTED_COUNTRIES.map(c => c.id));
         const include = incList.map(id => id.toLowerCase()).filter(id => validIds.has(id));
         const exclude = excList.map(id => id.toLowerCase()).filter(id => validIds.has(id));
-        const countries = SUPPORTED_COUNTRIES.filter(c => (include.length ? include.includes(c.id) : true) && !exclude.includes(c.id));
+        const selectedCountries = SUPPORTED_COUNTRIES.filter(c => (include.length ? include.includes(c.id) : true) && !exclude.includes(c.id));
+        const countries = hasAnyCatalogEvidence()
+            ? selectedCountries.filter(c => countryHasActualChannels(c.id))
+            : selectedCountries;
         // Detect optional embedded proxy segments in cfg string: ...-mfu_<b64url>-mfp_<b64url>
         let mfUrl = '';
         let mfPsw = '';
@@ -2522,12 +2627,13 @@ app.get(['/configure/:cfg/free/manifest.json', '/configure/:cfg/manifest.json'],
     (req as any).url = `/${encodeURIComponent(String(req.params.cfg || ''))}${freeSuffix}/manifest.json`;
     next();
 });
-app.get(['/:cfg/free/manifest.json', '/:cfg/manifest.json'], (req: Request, res: Response) => {
+app.get(['/:cfg/free/manifest.json', '/:cfg/manifest.json'], async (req: Request, res: Response) => {
     try {
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
+        await ensureInitialCatalogsReady();
         const raw = String(req.params.cfg || '');
         const parts = raw.split('&').filter(Boolean);
         const cfg: Record<string, string> = {};
@@ -2539,7 +2645,10 @@ app.get(['/:cfg/free/manifest.json', '/:cfg/manifest.json'], (req: Request, res:
         const showHomeCatalog = isTruthyToggle(cfg.homeCatalog) || isTruthyToggle(cfg.home) || isTruthyToggle(cfg.hc);
         const include = cfg.include ? cfg.include.split(',').map(s => s.trim()) : null;
         const exclude = cfg.exclude ? cfg.exclude.split(',').map(s => s.trim()) : [];
-        const countries = SUPPORTED_COUNTRIES.filter(c => (include ? include.includes(c.id) : true) && !exclude.includes(c.id));
+        const selectedCountries = SUPPORTED_COUNTRIES.filter(c => (include ? include.includes(c.id) : true) && !exclude.includes(c.id));
+        const countries = hasAnyCatalogEvidence()
+            ? selectedCountries.filter(c => countryHasActualChannels(c.id))
+            : selectedCountries;
         const dyn = {
             ...manifest,
             logo: getRequestLogoUrl(req),
@@ -2573,16 +2682,20 @@ app.get(['/:cfg/free/manifest.json', '/:cfg/manifest.json'], (req: Request, res:
     }
 });
 // Query-based: /manifest.json?include=it,uk&exclude=de
-app.get(['/free/manifest.json', '/manifest.json'], (req: Request, res: Response) => {
+app.get(['/free/manifest.json', '/manifest.json'], async (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
+    await ensureInitialCatalogsReady();
     // include=it,uk or exclude=de,fr
     const showHomeCatalog = isTruthyToggle(req.query.homeCatalog) || isTruthyToggle(req.query.home) || isTruthyToggle(req.query.hc);
     const include = typeof req.query.include === 'string' ? String(req.query.include).split(',').map(s => s.trim()) : null;
     const exclude = typeof req.query.exclude === 'string' ? String(req.query.exclude).split(',').map(s => s.trim()) : [];
-    const countries = SUPPORTED_COUNTRIES.filter(c => (include ? include.includes(c.id) : true) && !exclude.includes(c.id));
+    const selectedCountries = SUPPORTED_COUNTRIES.filter(c => (include ? include.includes(c.id) : true) && !exclude.includes(c.id));
+    const countries = hasAnyCatalogEvidence()
+        ? selectedCountries.filter(c => countryHasActualChannels(c.id))
+        : selectedCountries;
     const dyn = {
         ...manifest,
         logo: getRequestLogoUrl(req),
@@ -3099,31 +3212,43 @@ async function refreshDailyCache() {
     refreshing = true;
     try {
         vdbg('Refreshing daily Vavoo catalog cache…');
-        let sig = await getVavooSignature(null);
-        if (!sig) throw new Error('No signature');
+        let sig = await getVavooSignature(null).catch(() => null);
         const countries: Record<string, any[]> = {};
         for (const c of SUPPORTED_COUNTRIES) {
             if (VAVOO_REFRESH_WHITELIST && !VAVOO_REFRESH_WHITELIST.has(c.id)) {
                 if (currentCache.countries[c.id]?.length) countries[c.id] = currentCache.countries[c.id];
                 continue;
             }
+            let usedCatalogApi = false;
             try {
-                // Try primary group, then a few fallbacks for regions that might have alternate group names
-                const groupCandidates = [c.group, ...(c.id === 'nl' ? ['Netherlands', 'Holland'] : [])];
+                // Try primary group, then aliases for regions with alternate group names
+                const groupCandidates = getCountryGroupCandidates(c);
                 let items: any[] | null = null;
-                for (const g of groupCandidates) {
-                    items = await vavooCatalog(g, sig);
-                    if (items && items.length) break;
+                if (sig && Date.now() >= catalogApiCooldownUntil) {
+                    usedCatalogApi = true;
+                    for (const g of groupCandidates) {
+                        if (Date.now() < catalogApiCooldownUntil) break;
+                        items = await vavooCatalog(g, sig);
+                        if (items && items.length) break;
+                    }
+                    // retry with fresh signature if first attempt failed and catalog API is not in cooldown
+                    if ((!items || items.length === 0) && Date.now() >= catalogApiCooldownUntil) {
+                        try {
+                            const freshSig = await getVavooSignature(null).catch(() => null);
+                            if (freshSig) {
+                                sig = freshSig;
+                                for (const g of groupCandidates) {
+                                    if (Date.now() < catalogApiCooldownUntil) break;
+                                    items = await vavooCatalog(g, freshSig);
+                                    if (items && items.length) break;
+                                }
+                            }
+                        } catch { }
+                    }
                 }
-                // retry with fresh signature if first attempt failed or was incomplete
                 if (!items || items.length === 0) {
-                    try {
-                        const freshSig = await getVavooSignature(null);
-                        if (freshSig) {
-                            sig = freshSig;
-                            items = await vavooCatalog(c.group, freshSig);
-                        }
-                    } catch { }
+                    const fb = await fetchCountryItemsFromLive2(c);
+                    if (fb.length) items = fb;
                 }
                 const slim = (items || []).map((it: any) => ({
                     name: cleanupChannelName(String(it?.name || 'Unknown')),
@@ -3136,6 +3261,7 @@ async function refreshDailyCache() {
                 const isTruncated = c.id === 'it' && slim.length < 350 && existingCount >= 350;
                 if (slim.length > 0 && !isTruncated) {
                     countries[c.id] = slim;
+                    currentCache.countries[c.id] = slim;
                     writeCountryCatalogToDisk(c.id, { updatedAt: Date.now(), items: slim });
                     if ((globalThis as any).__vavooMetasCache) {
                         delete (globalThis as any).__vavooMetasCache[c.id];
@@ -3155,7 +3281,9 @@ async function refreshDailyCache() {
                     countries[c.id] = [];
                 }
             }
-            await sleep(500); // 500ms delay between countries to avoid Cloudflare rate limiting
+            if (usedCatalogApi && Date.now() >= catalogApiCooldownUntil) {
+                await sleep(500); // 500ms delay between countries to avoid Cloudflare rate limiting
+            }
         }
         const hasValidData = Object.values(countries).some(arr => arr.length > 0);
         if (hasValidData) {
