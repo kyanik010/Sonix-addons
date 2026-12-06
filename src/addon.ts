@@ -1376,10 +1376,10 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
 const manifest: Manifest = {
     id: 'org.stremio.vavoo.clean',
     version: '5.1.0',
-    name: 'TvVoo | ElfHosted',
-    description: "Stremio addon that lists VAVOO TV channels and resolves clean HLS using the viewer's IP.",
+    name: 'SONIX ADDONS',
+    description: "SONIX ADDONS — Stremio addon that lists VAVOO TV channels and resolves clean HLS streams using the viewer's IP.",
     background: 'https://raw.githubusercontent.com/qwertyuiop8899/StreamViX/refs/heads/main/public/backround.png',
-    logo: 'https://i.imgur.com/miRBJ2B.png',
+    logo: '/sonix-logo.png',
     types: ['tv'],
     // Explicitly include both 'vavoo' and 'vavoo_' so clients that match prefixes strictly will route streams here
     idPrefixes: ['vavoo', 'vavoo_'],
@@ -1403,7 +1403,7 @@ const manifest: Manifest = {
         }))
     ],
     resources: ['catalog', 'meta', 'stream'],
-    behaviorHints: { configurable: true, configurationRequired: false, epgProvider: true } as any,
+    behaviorHints: { configurable: false, configurationRequired: false, epgProvider: true } as any,
     stremioAddonsConfig: {
         issuer: "https://stremio-addons.net",
         signature: "eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0..AEkVpgWVbgdJjE3cp31T4Q.CPmNnZ_2DJV3-gvqMSQf3p23an-90tk1gFl9nd0GEgw27DAn6gBnKPMQsSn0bJwOC4xuGpGpswN5FqTaae6rPs1WQGbvAMINuihb2WTvMpBw3rE1Plt8S_rRvsW1FBWO.QTNtrqn1tT7IiJcZ-kO6PA"
@@ -2136,8 +2136,20 @@ app.use((req: Request, res: Response, next: NextFunction) => {
         next();
     });
 });
-// Serve static assets from dist (landing.html, tvvoo.png)
+// Serve static assets from dist (landing.html, sonix-logo.png, tvvoo.png)
 app.use(express.static(__dirname, { etag: false, maxAge: 0 }));
+// Build an absolute logo URL hosted on this addon server for Stremio clients
+function getRequestLogoUrl(req: Request): string {
+    const publicBase = (process.env.PUBLIC_URL || process.env.BASE_URL || '').trim().replace(/\/+$/, '');
+    const protoHeader = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+    const proto = protoHeader.split(',')[0].trim() || 'https';
+    const hostHeader = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+    const hostStr = hostHeader.split(',')[0].trim();
+    if (hostStr) return `${proto}://${hostStr}/sonix-logo.png`;
+    if (publicBase) return `${publicBase}/sonix-logo.png`;
+    if (lastRequestHost) return `${lastRequestHost.replace(/\/+$/, '')}/sonix-logo.png`;
+    return '/sonix-logo.png';
+}
 // Compute absolute URL for fallback poster/logo on each request
 const FALLBACK_POSTER_FILE = path.join(__dirname, 'tvvoo.png');
 // Always use absolute raw GitHub URL for fallback artwork
@@ -2382,7 +2394,8 @@ app.get(['/cfg-:cfg/free/manifest.json', '/cfg-:cfg/force/manifest.json', '/cfg-
         if (mfp && mfp[1]) mfPsw = fromB64UrlSafe(mfp[1]);
         const dyn = {
             ...manifest,
-            behaviorHints: { ...(manifest as any).behaviorHints, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
+            logo: getRequestLogoUrl(req),
+            behaviorHints: { ...(manifest as any).behaviorHints, configurable: false, configurationRequired: false, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
             catalogs: [
                 // TV catalogs for Discovery
                 ...countries.map(c => {
@@ -2437,7 +2450,8 @@ app.get(['/:cfg/free/manifest.json', '/:cfg/manifest.json'], (req: Request, res:
         const countries = SUPPORTED_COUNTRIES.filter(c => (include ? include.includes(c.id) : true) && !exclude.includes(c.id));
         const dyn = {
             ...manifest,
-            behaviorHints: { ...(manifest as any).behaviorHints, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
+            logo: getRequestLogoUrl(req),
+            behaviorHints: { ...(manifest as any).behaviorHints, configurable: false, configurationRequired: false, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
             catalogs: [
                 // TV catalogs for Discovery
                 ...countries.map(c => {
@@ -2477,7 +2491,8 @@ app.get(['/free/manifest.json', '/manifest.json'], (req: Request, res: Response)
     const countries = SUPPORTED_COUNTRIES.filter(c => (include ? include.includes(c.id) : true) && !exclude.includes(c.id));
     const dyn = {
         ...manifest,
-        behaviorHints: { ...(manifest as any).behaviorHints, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
+        logo: getRequestLogoUrl(req),
+        behaviorHints: { ...(manifest as any).behaviorHints, configurable: false, configurationRequired: false, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
         catalogs: [
             // TV catalogs for Discovery
             ...countries.map(c => {
@@ -2630,6 +2645,24 @@ app.get('/cfg-:cfg/configure', (_req: Request, res: Response) => {
     } catch {
         res.send('<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
     }
+});
+// Serve official SONIX ADDONS logo directly from dist or public
+app.get('/sonix-logo.png', (_req: Request, res: Response) => {
+    const candidates = [
+        path.join(__dirname, 'sonix-logo.png'),
+        path.resolve(__dirname, '../public/sonix-logo.png'),
+    ];
+    for (const p of candidates) {
+        try {
+            if (fs.existsSync(p)) {
+                const bin = fs.readFileSync(p);
+                res.setHeader('Content-Type', 'image/png');
+                res.setHeader('Cache-Control', 'public, max-age=86400');
+                return res.send(bin);
+            }
+        } catch { }
+    }
+    res.status(404).end();
 });
 // Serve fallback poster/logo if present in dist
 app.get('/tvvoo.png', (_req: Request, res: Response) => {
