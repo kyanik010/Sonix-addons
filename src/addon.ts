@@ -491,6 +491,20 @@ function shardPathCandidates(cid: string): string[] {
 // Cache resolved hints per country and baseName to avoid repeated fuzzy matching
 type ResolvedHint = { logo?: string; cat?: string };
 const resolvedHints: Record<string, Record<string, ResolvedHint>> = {};
+const pendingHintsTimers: Record<string, NodeJS.Timeout> = {};
+function scheduleWriteHints(countryId: string) {
+    if (pendingHintsTimers[countryId]) return;
+    pendingHintsTimers[countryId] = setTimeout(() => {
+        delete pendingHintsTimers[countryId];
+        try {
+            const bucket = resolvedHints[countryId];
+            if (bucket) writeHints(countryId, bucket);
+        } catch { }
+    }, 500);
+    if (typeof (pendingHintsTimers[countryId] as any)?.unref === 'function') {
+        (pendingHintsTimers[countryId] as any).unref();
+    }
+}
 function getResolvedHint(countryId: string, baseName: string): ResolvedHint {
     const key = baseName.toLowerCase();
     let bucket = resolvedHints[countryId];
@@ -505,15 +519,15 @@ function getResolvedHint(countryId: string, baseName: string): ResolvedHint {
         logo = findBestLogo(countryId, baseName);
         cat = findBestCategory(countryId, baseName);
     } else {
-        logo = findStaticLogo(countryId, baseName);
-        cat = findStaticCategory(countryId, baseName);
+        const match = findStaticBest(countryId, baseName);
+        logo = (match?.logo || undefined) || undefined;
+        cat = (match?.category || undefined) || undefined;
     }
     const h = { logo, cat } as ResolvedHint;
     // Italy categories come from the M3U fetched at runtime: don't pin a miss before it has loaded
     if (countryId === 'it' && !cat) return h;
     bucket[key] = h;
-    // write-through persist (best-effort)
-    try { writeHints(countryId, bucket); } catch { }
+    scheduleWriteHints(countryId);
     return h;
 }
 function loadShardForCountry(cid: string): void {
@@ -605,16 +619,74 @@ try {
         }
     }
 } catch { }
-function findStaticBest(countryId: string, baseName: string): StaticEntry | null {
+type StaticIndexedCountry = {
+    sourceLen: number;
+    exactMap: Map<string, StaticEntry>;
+    entries: Array<{ entry: StaticEntry; gramsCount: number; gramCounts: Map<string, number> }>;
+};
+const staticIndexByCountry: Record<string, StaticIndexedCountry> = {};
+function getStaticIndex(countryId: string): StaticIndexedCountry | null {
     if (!staticByCountry[countryId] || !staticByCountry[countryId].length) loadShardForCountry(countryId);
     const list = staticByCountry[countryId] || [];
     if (!list.length) return null;
-    let best = 0; let bestIdx = -1;
+    const existing = staticIndexByCountry[countryId];
+    if (existing && existing.sourceLen === list.length) return existing;
+    const exactMap = new Map<string, StaticEntry>();
+    const entries: StaticIndexedCountry['entries'] = new Array(list.length);
     for (let i = 0; i < list.length; i++) {
-        const score = diceSimilarity(baseName, list[i].name || '');
-        if (score > best) { best = score; bestIdx = i; }
+        const entry = list[i];
+        const rawName = entry.name || '';
+        const norm = normalizeName(rawName);
+        if (norm && !exactMap.has(norm)) exactMap.set(norm, entry);
+        const grams = bigrams(rawName);
+        const gramCounts = new Map<string, number>();
+        for (const g of grams) gramCounts.set(g, (gramCounts.get(g) || 0) + 1);
+        entries[i] = { entry, gramsCount: grams.length, gramCounts };
     }
-    return best >= 0.85 && bestIdx >= 0 ? list[bestIdx] : null;
+    const built: StaticIndexedCountry = { sourceLen: list.length, exactMap, entries };
+    staticIndexByCountry[countryId] = built;
+    return built;
+}
+function findStaticBest(countryId: string, baseName: string): StaticEntry | null {
+    const idx = getStaticIndex(countryId);
+    if (!idx) return null;
+    const normTarget = normalizeName(baseName);
+    if (normTarget) {
+        const exact = idx.exactMap.get(normTarget);
+        if (exact) return exact;
+    }
+    const A = bigrams(baseName);
+    if (!A.length) return null;
+    let best = 0;
+    let bestEntry: StaticEntry | null = null;
+    const lenA = A.length;
+    for (let i = 0; i < idx.entries.length; i++) {
+        const item = idx.entries[i];
+        const lenB = item.gramsCount;
+        if (!lenB) continue;
+        // Upper bound on Dice coefficient is 2 * min(lenA, lenB) / (lenA + lenB)
+        if ((2 * (lenA < lenB ? lenA : lenB)) / (lenA + lenB) < Math.max(0.85, best)) continue;
+        let inter = 0;
+        const seen = new Map<string, number>();
+        for (let k = 0; k < lenA; k++) {
+            const g = A[k];
+            const avail = item.gramCounts.get(g) || 0;
+            if (avail > 0) {
+                const used = seen.get(g) || 0;
+                if (used < avail) {
+                    inter++;
+                    seen.set(g, used + 1);
+                }
+            }
+        }
+        const score = (2 * inter) / (lenA + lenB);
+        if (score > best) {
+            best = score;
+            bestEntry = item.entry;
+            if (best >= 0.999) break;
+        }
+    }
+    return best >= 0.85 ? bestEntry : null;
 }
 function findStaticLogo(countryId: string, baseName: string): string | undefined {
     const e = findStaticBest(countryId, baseName);
