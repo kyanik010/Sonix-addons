@@ -1373,22 +1373,85 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
     }
 }
 
+const DEFAULT_PUBLIC_BASE_URL = 'https://28f6c7afa502-sonix-addons-docker.baby-beamup.club';
+const SONIX_PROMO_CATALOG_ID = 'sonix_premium_promo';
+const SONIX_PROMO_META_ID = 'vavoo_sonix_premium';
+const SONIX_STORE_URL = 'https://store1-gules.vercel.app/';
+const SONIX_PROMO_CATALOG = {
+    id: SONIX_PROMO_CATALOG_ID,
+    type: 'tv' as const,
+    name: 'SONIX ADDONS • PREMIUM',
+    extra: [] as any[]
+};
+
+function normalizePublicBaseUrl(proto: string, hostStr: string): string {
+    const cleanHost = (hostStr || '').split(',')[0].trim();
+    if (!cleanHost) return '';
+    const hostNoPort = cleanHost.split(':')[0].toLowerCase();
+    // BeamUp proxy forwards the internal app name without ".baby-beamup.club"
+    if (!hostNoPort.includes('.') && hostNoPort !== 'localhost') {
+        return `https://${cleanHost}.baby-beamup.club`;
+    }
+    const cleanProto = (proto || 'https').split(',')[0].trim() || 'https';
+    return `${cleanProto}://${cleanHost}`;
+}
+
+function buildSonixPromoPreview(baseUrl: string) {
+    const base = baseUrl ? baseUrl.replace(/\/+$/, '') : DEFAULT_PUBLIC_BASE_URL;
+    return {
+        id: SONIX_PROMO_META_ID,
+        type: 'tv' as const,
+        name: 'SONIX ADDONS — الاشتراك في SONIX PREMIUM',
+        poster: `${base}/sonix-premium-poster.png`,
+        posterShape: 'poster' as any,
+        logo: `${base}/sonix-logo.png`,
+        background: `${base}/sonix-premium-bg.png`,
+        description: `للاشتراك في الخطة بريميوم اضغط هنا: ${SONIX_STORE_URL}`,
+        genres: ['SONIX PREMIUM'],
+    };
+}
+
+function buildSonixPromoMeta(baseUrl: string) {
+    const preview = buildSonixPromoPreview(baseUrl);
+    return {
+        ...preview,
+        releaseInfo: 'SONIX PREMIUM',
+        website: SONIX_STORE_URL,
+        links: [
+            {
+                name: '👑 الاشتراك في SONIX PREMIUM',
+                category: 'SONIX PREMIUM',
+                url: SONIX_STORE_URL,
+            },
+            {
+                name: 'للاشتراك في الخطة بريميوم اضغط هنا',
+                category: 'المتجر الرسمي',
+                url: SONIX_STORE_URL,
+            },
+        ],
+        behaviorHints: {
+            defaultVideoId: SONIX_PROMO_META_ID,
+        },
+    };
+}
+
 const manifest: Manifest = {
     id: 'org.stremio.vavoo.clean',
     version: '5.1.0',
     name: 'SONIX ADDONS',
     description: "SONIX ADDONS — Stremio addon that lists VAVOO TV channels and resolves clean HLS streams using the viewer's IP.",
-    background: 'https://raw.githubusercontent.com/qwertyuiop8899/StreamViX/refs/heads/main/public/backround.png',
-    logo: '/sonix-logo.png',
+    background: `${DEFAULT_PUBLIC_BASE_URL}/sonix-premium-bg.png`,
+    logo: `${DEFAULT_PUBLIC_BASE_URL}/sonix-logo.png`,
     types: ['tv'],
     // Explicitly include both 'vavoo' and 'vavoo_' so clients that match prefixes strictly will route streams here
     idPrefixes: ['vavoo', 'vavoo_'],
     catalogs: [
+        SONIX_PROMO_CATALOG,
         // TV catalogs for Discovery (with genres)
         ...SUPPORTED_COUNTRIES.map(c => ({
             id: buildTvCatalogId(c.id),
             type: 'tv' as const,
-            name: `TvVoo • ${c.name}`,
+            name: `SONIX • ${c.name}`,
             extra: [
                 ...(c.id === EPG_COUNTRY_ID ? [{ name: 'date', isRequired: false }] : []),
                 { name: 'skip', isRequired: false }
@@ -1433,6 +1496,11 @@ if (VAVOO_DISABLE_EPG) {
 builder.defineCatalogHandler(async ({ id, type, extra }: { id: string; type: string; extra?: any }) => {
     try {
         console.log('[CATALOG] Request:', { id, type, extra: JSON.stringify(extra) });
+        if (type === 'tv' && id === SONIX_PROMO_CATALOG_ID) {
+            const skipVal = (extra && typeof (extra as any).skip !== 'undefined') ? Math.max(0, parseInt(String((extra as any).skip), 10) || 0) : 0;
+            if (skipVal > 0) return { metas: [], cacheMaxAge: 300 };
+            return { metas: [buildSonixPromoPreview(getActiveBaseUrl())], cacheMaxAge: 300 };
+        }
         
         // Handle standard TV catalogs, Home-enabled TV catalogs, and Search catalogs
         let country = SUPPORTED_COUNTRIES.find(c => id === buildTvCatalogId(c.id));
@@ -1747,6 +1815,9 @@ builder.defineCatalogHandler(async ({ id, type, extra }: { id: string; type: str
 // Optional Meta handler: provide basic meta for a given id (some clients request meta before streams)
 builder.defineMetaHandler(async ({ type, id }: { type: string; id: string }) => {
     if (type !== 'tv') return { meta: null as any };
+    if (id === SONIX_PROMO_META_ID) {
+        return { meta: buildSonixPromoMeta(getActiveBaseUrl()), cacheMaxAge: 300 };
+    }
     if (!id.startsWith('vavoo')) return { meta: null as any };
     try {
         // Parse id just like in stream handler
@@ -1892,6 +1963,19 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
     try {
         const fullId = id;
         const cleanId = (id || '').replace(/:epg:.*$/, '');
+        if (cleanId === SONIX_PROMO_META_ID) {
+            return {
+                streams: [
+                    {
+                        name: '👑 SONIX PREMIUM',
+                        title: 'الاشتراك في SONIX PREMIUM\nللاشتراك في الخطة بريميوم اضغط هنا',
+                        description: `👑 الاشتراك في SONIX PREMIUM — متجر SONIX الرسمي: ${SONIX_STORE_URL}`,
+                        externalUrl: SONIX_STORE_URL,
+                    } as any,
+                ],
+                cacheMaxAge: 300,
+            };
+        }
         id = cleanId;
         // Accept both 'vavoo:<...>' (legacy) and 'vavoo_<...>' (current)
         let rest = '';
@@ -2121,7 +2205,7 @@ let lastRequestUrl = '';
 app.use((req: Request, res: Response, next: NextFunction) => {
     const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
     const hostStr = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
-    const hostUrl = hostStr ? `${proto}://${hostStr}` : '';
+    const hostUrl = normalizePublicBaseUrl(proto, hostStr);
     const reqUrl = req.originalUrl || req.url || '';
 
     if (hostUrl) lastRequestHost = hostUrl;
@@ -2136,19 +2220,25 @@ app.use((req: Request, res: Response, next: NextFunction) => {
         next();
     });
 });
-// Serve static assets from dist (landing.html, sonix-logo.png, tvvoo.png)
+// Serve static assets from dist (landing.html, sonix-logo.png, sonix-premium-*.png, tvvoo.png)
 app.use(express.static(__dirname, { etag: false, maxAge: 0 }));
+function getActiveBaseUrl(req?: Request): string {
+    const publicBase = (process.env.PUBLIC_URL || process.env.BASE_URL || '').trim().replace(/\/+$/, '');
+    if (publicBase) return publicBase;
+    if (req) {
+        const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+        const hostStr = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+        const resolved = normalizePublicBaseUrl(proto, hostStr);
+        if (resolved) return resolved;
+    }
+    const store = requestContext.getStore();
+    if (store?.host) return store.host.replace(/\/+$/, '');
+    if (lastRequestHost) return lastRequestHost.replace(/\/+$/, '');
+    return DEFAULT_PUBLIC_BASE_URL;
+}
 // Build an absolute logo URL hosted on this addon server for Stremio clients
 function getRequestLogoUrl(req: Request): string {
-    const publicBase = (process.env.PUBLIC_URL || process.env.BASE_URL || '').trim().replace(/\/+$/, '');
-    const protoHeader = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-    const proto = protoHeader.split(',')[0].trim() || 'https';
-    const hostHeader = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
-    const hostStr = hostHeader.split(',')[0].trim();
-    if (hostStr) return `${proto}://${hostStr}/sonix-logo.png`;
-    if (publicBase) return `${publicBase}/sonix-logo.png`;
-    if (lastRequestHost) return `${lastRequestHost.replace(/\/+$/, '')}/sonix-logo.png`;
-    return '/sonix-logo.png';
+    return `${getActiveBaseUrl(req)}/sonix-logo.png`;
 }
 // Compute absolute URL for fallback poster/logo on each request
 const FALLBACK_POSTER_FILE = path.join(__dirname, 'tvvoo.png');
@@ -2395,8 +2485,10 @@ app.get(['/cfg-:cfg/free/manifest.json', '/cfg-:cfg/force/manifest.json', '/cfg-
         const dyn = {
             ...manifest,
             logo: getRequestLogoUrl(req),
+            background: `${getActiveBaseUrl(req)}/sonix-premium-bg.png`,
             behaviorHints: { ...(manifest as any).behaviorHints, configurable: false, configurationRequired: false, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
             catalogs: [
+                SONIX_PROMO_CATALOG,
                 // TV catalogs for Discovery
                 ...countries.map(c => {
                     const opts = categoriesOptionsForCountry(c.id);
@@ -2405,7 +2497,7 @@ app.get(['/cfg-:cfg/free/manifest.json', '/cfg-:cfg/force/manifest.json', '/cfg-
                         { name: 'skip', isRequired: false }
                     ];
                     if (opts.length) extra.push({ name: 'genre', options: opts, isRequired: false } as any);
-                    return { id: buildTvCatalogId(c.id, showHomeCatalog), type: 'tv' as const, name: `TvVoo • ${c.name}`, extra };
+                    return { id: buildTvCatalogId(c.id, showHomeCatalog), type: 'tv' as const, name: `SONIX • ${c.name}`, extra };
                 }),
                 // TV Search catalogs (search only)
                 ...countries.map(c => ({
@@ -2451,8 +2543,10 @@ app.get(['/:cfg/free/manifest.json', '/:cfg/manifest.json'], (req: Request, res:
         const dyn = {
             ...manifest,
             logo: getRequestLogoUrl(req),
+            background: `${getActiveBaseUrl(req)}/sonix-premium-bg.png`,
             behaviorHints: { ...(manifest as any).behaviorHints, configurable: false, configurationRequired: false, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
             catalogs: [
+                SONIX_PROMO_CATALOG,
                 // TV catalogs for Discovery
                 ...countries.map(c => {
                     const opts = categoriesOptionsForCountry(c.id);
@@ -2462,13 +2556,13 @@ app.get(['/:cfg/free/manifest.json', '/:cfg/manifest.json'], (req: Request, res:
                         ...(c.id === EPG_COUNTRY_ID ? [{ name: 'date', isRequired: false }] : [])
                     ];
                     if (opts.length) extra.push({ name: 'genre', options: opts, isRequired: false } as any);
-                    return { id: buildTvCatalogId(c.id, showHomeCatalog), type: 'tv' as const, name: `Vavoo TV • ${c.name}`, extra };
+                    return { id: buildTvCatalogId(c.id, showHomeCatalog), type: 'tv' as const, name: `SONIX • ${c.name}`, extra };
                 }),
                 // TV Search catalogs (search only)
                 ...countries.map(c => ({
                     id: `vavoo_search_${c.id}`,
                     type: 'tv' as const,
-                    name: `🔎  ${c.name}`,
+                    name: `🔎 ${c.name}`,
                     extra: [{ name: 'search', isRequired: true }]
                 }))
             ],
@@ -2492,8 +2586,10 @@ app.get(['/free/manifest.json', '/manifest.json'], (req: Request, res: Response)
     const dyn = {
         ...manifest,
         logo: getRequestLogoUrl(req),
+        background: `${getActiveBaseUrl(req)}/sonix-premium-bg.png`,
         behaviorHints: { ...(manifest as any).behaviorHints, configurable: false, configurationRequired: false, epgProvider: countries.some(c => c.id === EPG_COUNTRY_ID) },
         catalogs: [
+            SONIX_PROMO_CATALOG,
             // TV catalogs for Discovery
             ...countries.map(c => {
                 const opts = categoriesOptionsForCountry(c.id);
@@ -2503,7 +2599,7 @@ app.get(['/free/manifest.json', '/manifest.json'], (req: Request, res: Response)
                     ...(c.id === EPG_COUNTRY_ID ? [{ name: 'date', isRequired: false }] : [])
                 ];
                 if (opts.length) extra.push({ name: 'genre', options: opts, isRequired: false } as any);
-                return { id: buildTvCatalogId(c.id, showHomeCatalog), type: 'tv' as const, name: `Vavoo TV • ${c.name}`, extra };
+                return { id: buildTvCatalogId(c.id, showHomeCatalog), type: 'tv' as const, name: `SONIX • ${c.name}`, extra };
             }),
             // TV Search catalogs (search only)
             ...countries.map(c => ({
@@ -2646,24 +2742,26 @@ app.get('/cfg-:cfg/configure', (_req: Request, res: Response) => {
         res.send('<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
     }
 });
-// Serve official SONIX ADDONS logo directly from dist or public
-app.get('/sonix-logo.png', (_req: Request, res: Response) => {
-    const candidates = [
-        path.join(__dirname, 'sonix-logo.png'),
-        path.resolve(__dirname, '../public/sonix-logo.png'),
-    ];
-    for (const p of candidates) {
-        try {
-            if (fs.existsSync(p)) {
-                const bin = fs.readFileSync(p);
-                res.setHeader('Content-Type', 'image/png');
-                res.setHeader('Cache-Control', 'public, max-age=86400');
-                return res.send(bin);
-            }
-        } catch { }
-    }
-    res.status(404).end();
-});
+// Serve official SONIX ADDONS artwork directly from dist or public
+for (const assetName of ['sonix-logo.png', 'sonix-premium-poster.png', 'sonix-premium-bg.png']) {
+    app.get(`/${assetName}`, (_req: Request, res: Response) => {
+        const candidates = [
+            path.join(__dirname, assetName),
+            path.resolve(__dirname, `../public/${assetName}`),
+        ];
+        for (const p of candidates) {
+            try {
+                if (fs.existsSync(p)) {
+                    const bin = fs.readFileSync(p);
+                    res.setHeader('Content-Type', 'image/png');
+                    res.setHeader('Cache-Control', 'public, max-age=86400');
+                    return res.send(bin);
+                }
+            } catch { }
+        }
+        res.status(404).end();
+    });
+}
 // Serve fallback poster/logo if present in dist
 app.get('/tvvoo.png', (_req: Request, res: Response) => {
     const candidates = [
