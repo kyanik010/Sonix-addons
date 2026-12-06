@@ -13,11 +13,10 @@ jobs:
         with:
           ref: sonix-rebrand
           fetch-depth: 0
-
-      - name: Deploy to BeamUp
+        - name: Deploy to BeamUp
         uses: Stremio/beamup-deploy-action@v1.0.1
         with:
           ssh_private_key: ${{ secrets.SSH_PRIVATE_KEY }}
           username_github: "kyanik010"
           beamup_host: "a.baby-beamup.club"
-          project_name: "sonix-addons"
+          project_name: "sonix-addons-docker"
