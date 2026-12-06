@@ -1406,7 +1406,7 @@ function buildSonixPromoPreview(baseUrl: string) {
         posterShape: 'poster' as any,
         logo: `${base}/sonix-logo.png`,
         background: `${base}/sonix-premium-bg.png`,
-        description: `للاشتراك في الخطة بريميوم اضغط هنا: ${SONIX_STORE_URL}`,
+        description: 'للاشتراك في الخطة بريميوم اضغط زر تشغيل',
         genres: ['SONIX PREMIUM'],
     };
 }
