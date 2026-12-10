@@ -740,6 +740,67 @@ function maskSig(s: string): string {
     return `${s.slice(0, 8)}${'*'.repeat(Math.max(0, s.length - 16))}${s.slice(-8)}`;
 }
 
+const CANONICAL_HEADER_NAMES: Record<string, string> = {
+    'user-agent': 'User-Agent',
+    'referer': 'Referer',
+    'referrer': 'Referer',
+    'origin': 'Origin',
+    'authorization': 'Authorization',
+    'cookie': 'Cookie',
+    'accept': 'Accept',
+    'accept-language': 'Accept-Language',
+    'range': 'Range',
+    'x-forwarded-for': 'X-Forwarded-For',
+    'x-real-ip': 'X-Real-IP'
+};
+
+export function sanitizeRequestHeaders(hdrs?: Record<string, unknown> | null): Record<string, string> {
+    if (!hdrs || typeof hdrs !== 'object' || Array.isArray(hdrs)) return {};
+    const out: Record<string, string> = {};
+    const seenLower = new Map<string, string>();
+    for (const [rawKey, rawVal] of Object.entries(hdrs)) {
+        const key = String(rawKey || '').trim();
+        if (!key || /[\r\n\0:]/.test(key)) continue;
+        const lower = key.toLowerCase();
+        if (lower === 'host' || lower === 'content-length') continue;
+        if (rawVal === null || rawVal === undefined) continue;
+        const val = String(rawVal).trim();
+        if (!val || val === 'null' || val === 'undefined' || /[\r\n\0]/.test(val)) continue;
+        const canonical = CANONICAL_HEADER_NAMES[lower] || key;
+        const prevKey = seenLower.get(lower);
+        if (prevKey && prevKey !== canonical) {
+            delete out[prevKey];
+        }
+        seenLower.set(lower, canonical);
+        out[canonical] = val;
+    }
+    return out;
+}
+
+export function buildCleanBehaviorHints(hdrs?: Record<string, string> | null): {
+    isLive: true;
+    notWebReady?: true;
+    proxyHeaders?: { request: Record<string, string> };
+} {
+    const cleanHdrs = sanitizeRequestHeaders(hdrs);
+    if (Object.keys(cleanHdrs).length === 0) {
+        return { isLive: true };
+    }
+    return {
+        isLive: true,
+        notWebReady: true,
+        proxyHeaders: {
+            request: cleanHdrs
+        }
+    };
+}
+
+function redactLogUrl(rawUrl: string): string {
+    return String(rawUrl || '')
+        .replace(/([?&](?:api_password|password|token|sig|vavoo_auth|auth)=)[^&#\s]+/gi, '$1***')
+        .replace(/((?:^|[/-])(?:mfu|mfp)_)[^/-]+/gi, '$1***');
+}
+
 // Toggle to include stream headers: default OFF
 function shouldIncludeStreamHeaders(req: any): boolean {
     try {
@@ -1414,13 +1475,12 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
             }
         }
 
-        const sigPreview = VAVOO_LOG_SIG_FULL ? String(addonSig) : maskSig(String(addonSig));
+        const sigPreview = maskSig(String(addonSig));
         vdbg('Ping OK, addonSig preview:', sigPreview);
 
         // Decode and REWRITE addonSig: replace ips with client IP, then re-encode
         try {
             const decoded = Buffer.from(String(addonSig), 'base64').toString('utf8');
-            vdbg('addonSig base64 decoded (truncated):', decoded.substring(0, 500));
             let sigObj: any = null;
             try { sigObj = JSON.parse(decoded); } catch { }
             if (sigObj) {
@@ -1459,7 +1519,7 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
         } else {
             vdbg('Resolve will use SERVER IP (no client IP observed)');
         }
-        vdbg('Resolve using signature:', VAVOO_LOG_SIG_FULL ? String(addonSig) : maskSig(String(addonSig)));
+        vdbg('Resolve using signature:', maskSig(String(addonSig)));
         const resolveBody = JSON.stringify({ language: 'de', region: 'AT', url: vavooPlayUrl, clientVersion: '3.1.0' });
         for (const base of RESOLVE_BASES) {
             const endpoint = `${base}/mediahubmx-resolve.json`;
@@ -2193,9 +2253,7 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
             }
             return buildProxyUrl(origUrl, { baseUrl: mfUrl as string, password: mfPsw as string });
         };
-        const buildCleanBehaviorHints = (_hdrs?: Record<string, string>) => ({
-            isLive: true
-        });
+        const noFreezeHdrs: Record<string, string> = { 'User-Agent': DEFAULT_VAVOO_UA, 'Referer': 'https://vavoo.to/' };
         // Fallback: only use cached mfu/mfp if request lacks cfg context entirely, or had proxy tokens
         // Do NOT reuse cached proxy when current request has a cfg without mfu/mfp (clean path)
         if ((!mfUrl || !mfPsw) && id) {
@@ -2258,7 +2316,7 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
                         name: 'NoFreeze',
                         title: `[⚡] ${title} (No-Freeze)` as any,
                         url: noFreezeUrl,
-                        behaviorHints: { isLive: true } as any
+                        behaviorHints: buildCleanBehaviorHints(noFreezeHdrs) as any
                     });
                     try {
                         const resolved = await resolveVavooCleanUrl(it.url, clientIp);
@@ -2343,7 +2401,7 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
                 name: 'NoFreeze',
                 title: `[⚡] ${name} (No-Freeze)` as any,
                 url: noFreezeUrl,
-                behaviorHints: { isLive: true } as any
+                behaviorHints: buildCleanBehaviorHints(noFreezeHdrs) as any
             });
             vdbg('STREAM', { name, vavooUrl, clientIp });
             try {
@@ -2427,6 +2485,7 @@ interface LiveStreamSession {
     clientIp: string | null;
     streamUrl: string;
     baseUrl: string;
+    headers: Record<string, string>;
     validUntil: number;
     lastFetchedAt: number;
     lastManifest: string | null;
@@ -2434,7 +2493,7 @@ interface LiveStreamSession {
     refreshPromise: Promise<LiveStreamSession> | null;
 }
 
-class LiveManifestManager {
+export class LiveManifestManager {
     private sessions: Map<string, LiveStreamSession> = new Map();
 
     constructor() {
@@ -2484,12 +2543,16 @@ class LiveManifestManager {
             return session.lastManifest;
         }
 
-        const fetchUpstream = async (streamUrl: string): Promise<string> => {
+        const fetchUpstream = async (streamUrl: string, sessionHeaders: Record<string, string>): Promise<string> => {
+            const upstreamHeaders: Record<string, string> = {
+                'Accept': '*/*',
+                ...sanitizeRequestHeaders(sessionHeaders)
+            };
+            if (!upstreamHeaders['User-Agent']) {
+                upstreamHeaders['User-Agent'] = VAVOO_TS_UA;
+            }
             const res = await fetch(streamUrl, {
-                headers: {
-                    'User-Agent': 'VAVOO/2.6',
-                    'Accept': '*/*'
-                },
+                headers: upstreamHeaders,
                 agent: getAgent(streamUrl),
                 timeout: 3500
             } as any);
@@ -2504,9 +2567,9 @@ class LiveManifestManager {
 
         let rawM3u8: string;
         try {
-            rawM3u8 = await fetchUpstream(session.streamUrl);
+            rawM3u8 = await fetchUpstream(session.streamUrl, session.headers);
         } catch (err: any) {
-            console.warn(`[LiveManifest] Upstream fetch issue (${err.message}) for ${playUrl.substring(0, 80)}`);
+            console.warn(`[LiveManifest] Upstream fetch issue (${err.message}) for ${redactLogUrl(playUrl).substring(0, 80)}`);
 
             // If we have an existing recent manifest (< 10 seconds), serve it immediately to prevent player buffer stall!
             if (session.lastManifest && (now - session.lastManifestTime) < 10000) {
@@ -2518,7 +2581,7 @@ class LiveManifestManager {
 
             // Otherwise refresh synchronously
             session = await this.refreshSession(session, playUrl, clientIp, resolveFn);
-            rawM3u8 = await fetchUpstream(session.streamUrl);
+            rawM3u8 = await fetchUpstream(session.streamUrl, session.headers);
         }
 
         const rewritten = this.rewrite(rawM3u8, session.baseUrl);
@@ -2547,12 +2610,17 @@ class LiveManifestManager {
             const lastSlash = streamUrl.lastIndexOf('/');
             const baseUrl = lastSlash !== -1 ? streamUrl.substring(0, lastSlash + 1) : streamUrl;
             const validUntil = resolved.validUntil || (Date.now() + 20 * 60 * 1000);
+            const cleanSessionHeaders = sanitizeRequestHeaders(resolved.headers);
+            if (Object.keys(cleanSessionHeaders).length === 0) {
+                cleanSessionHeaders['User-Agent'] = VAVOO_TS_UA;
+            }
 
             const updated: LiveStreamSession = {
                 playUrl,
                 clientIp,
                 streamUrl,
                 baseUrl,
+                headers: cleanSessionHeaders,
                 validUntil,
                 lastFetchedAt: Date.now(),
                 lastManifest: current?.lastManifest || null,
@@ -2581,7 +2649,21 @@ class LiveManifestManager {
         const lines = raw.split(/\r?\n/);
         return lines.map(line => {
             const trimmed = line.trim();
-            if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+            if (!trimmed) return line;
+            if (trimmed.startsWith('#')) {
+                if (/\bURI="([^"]+)"/i.test(line)) {
+                    return line.replace(/(\bURI=")([^"]+)(")/gi, (_m, p1, uriVal, p3) => {
+                        if (/^https?:\/\//i.test(uriVal)) return `${p1}${uriVal}${p3}`;
+                        try {
+                            return `${p1}${new URL(uriVal, baseUrl).toString()}${p3}`;
+                        } catch {
+                            return `${p1}${uriVal}${p3}`;
+                        }
+                    });
+                }
+                return line;
+            }
+            if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
                 return line;
             }
             try {
@@ -3054,7 +3136,7 @@ app.get('/epg/lookup', (req: Request, res: Response) => {
 // Debug HTTP request logger (helps confirm if Stremio is hitting /stream)
 app.use((req: Request, _res: Response, next: NextFunction) => {
     if (process.env.VAVOO_DEBUG !== '0') {
-        try { console.log('[VAVOO] HTTP', req.method, req.url); } catch { }
+        try { console.log('[VAVOO] HTTP', req.method, redactLogUrl(req.url)); } catch { }
     }
     next();
 });
