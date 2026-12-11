@@ -915,7 +915,7 @@ const LIVE2_BASES = ['https://vavoo.to', 'https://voltop.net', 'https://vavoo.ne
 const RESOLVE_BASES = ['https://voltop.net', 'https://vavoo.net', 'https://kool.to', 'https://kool.ws', 'https://vavoo.to'];
 const V2_BASES = ['https://voltop.net', 'https://vavoo.net', 'https://kool.to', 'https://kool.ws', 'https://geil.to'];
 // Unsigned v2 API: GET /live/resolve?url=<base>/live/play/<play3 id>
-async function resolveVavooV2(play3Url: string): Promise<string | null> {
+async function resolveVavooV2(play3Url: string): Promise<{ url: string; headers?: Record<string, string> } | null> {
     const id = play3Url.match(/\/live2\/play3\/(\d+)/)?.[1];
     if (!id) return null;
     for (const base of V2_BASES) {
@@ -923,7 +923,18 @@ async function resolveVavooV2(play3Url: string): Promise<string | null> {
             const r = await fetch(`${base}/live/resolve?url=${encodeURIComponent(`${base}/live/play/${id}`)}`, { headers: { 'User-Agent': 'MediaHubMX/2' }, timeout: 5000 } as any);
             if (!r.ok) continue;
             const j: any = await r.json();
-            if (j && typeof j.url === 'string' && j.url.startsWith('http')) return j.url;
+            if (j && typeof j.url === 'string' && j.url.startsWith('http')) {
+                const extraHdrs = sanitizeRequestHeaders(j.headers);
+                return {
+                    url: j.url,
+                    headers: {
+                        'User-Agent': VAVOO_API_UA,
+                        'Referer': 'https://vavoo.to/',
+                        'Origin': 'https://vavoo.to',
+                        ...extraHdrs
+                    }
+                };
+            }
         } catch { }
     }
     return null;
@@ -1539,8 +1550,14 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
                     else if (resolveJson?.data?.url) resolved = String(resolveJson.data.url);
                     else if (resolveJson?.url) resolved = String(resolveJson.url);
                     if (resolved) {
-                        vdbg('Clean resolve SUCCESS', { url: resolved.substring(0, 200), base });
-                        return { url: resolved, headers: { 'User-Agent': DEFAULT_VAVOO_UA, 'Referer': 'https://vavoo.to/' }, validUntil: sigValidUntil || (Date.now() + 20 * 60 * 1000) };
+                        const rawHdrs = (Array.isArray(resolveJson) ? resolveJson[0]?.headers : (resolveJson?.data?.headers || resolveJson?.headers)) || {};
+                        const extraHdrs = sanitizeRequestHeaders(rawHdrs);
+                        vdbg('Clean resolve SUCCESS', { url: redactLogUrl(resolved).substring(0, 200), base });
+                        return {
+                            url: resolved,
+                            headers: { 'User-Agent': DEFAULT_VAVOO_UA, 'Referer': 'https://vavoo.to/', 'Origin': 'https://vavoo.to', ...extraHdrs },
+                            validUntil: sigValidUntil || (Date.now() + 20 * 60 * 1000)
+                        };
                     }
                     vdbg('Resolve OK but no url field in JSON.', { base });
                 } else {
@@ -1569,16 +1586,21 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
                 } as any);
 
                 let resolvedUrl: string | null = null;
+                let workerExtraHdrs: Record<string, string> = {};
                 if (workerRes.status === 302 || workerRes.status === 301) {
                     resolvedUrl = workerRes.headers.get('Location');
                 } else if (workerRes.ok) {
                     const j: any = await workerRes.json().catch(() => ({}));
                     resolvedUrl = j.url || null;
+                    workerExtraHdrs = sanitizeRequestHeaders(j.headers);
                 }
 
                 if (resolvedUrl) {
-                    vdbg('Worker fallback SUCCESS', { resolved: resolvedUrl.substring(0, 100), worker: selectedWorker });
-                    return { url: resolvedUrl, headers: { 'User-Agent': DEFAULT_VAVOO_UA, 'Referer': 'https://vavoo.to/' } };
+                    vdbg('Worker fallback SUCCESS', { resolved: redactLogUrl(resolvedUrl).substring(0, 100), worker: selectedWorker });
+                    return {
+                        url: resolvedUrl,
+                        headers: { 'User-Agent': DEFAULT_VAVOO_UA, 'Referer': 'https://vavoo.to/', 'Origin': 'https://vavoo.to', ...workerExtraHdrs }
+                    };
                 }
                 vdbg('Worker fallback failed to return URL', { status: workerRes.status, worker: selectedWorker });
             } catch (e) {
@@ -2308,9 +2330,8 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
                         } catch { }
                     }
                 } else {
-                    // Default (no proxy): No-Freeze (auto-refresh) + Clean fallback
-                    const store = requestContext.getStore();
-                    const currentHost = store?.host || lastRequestHost || 'https://test2.pizzapi.uk';
+                    // Default (no proxy): No-Freeze (full HLS proxy + auto-refresh) + Clean fallback
+                    const currentHost = getActiveBaseUrl(req as any);
                     const noFreezeUrl = `${currentHost}/live/manifest.m3u8?url=${encodeURIComponent(it.url)}`;
                     streams.push({
                         name: 'NoFreeze',
@@ -2330,19 +2351,21 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
             // Extra fallback: direct play3 links from the public live2 index
             try {
                 const play3 = await play3UrlsFor(cid, baseName);
+                const play3Hdrs = { 'User-Agent': VAVOO_TS_UA, 'Referer': 'https://vavoo.to/', 'Origin': 'https://vavoo.to' } as Record<string, string>;
                 // Cap V2 so a slow mirror never delays NoFreeze/Clean
                 const v2 = await Promise.race([
                     Promise.all(play3.map(u => resolveVavooV2(u).catch(() => null))),
-                    new Promise<(string | null)[]>(r => setTimeout(() => r([]), 6000)),
+                    new Promise<Array<{ url: string; headers?: Record<string, string> } | null>>(r => setTimeout(() => r([]), 6000)),
                 ]);
-                v2.forEach((u, i) => {
-                    if (!u) return;
+                v2.forEach((entry, i) => {
+                    if (!entry || !entry.url) return;
                     const t = play3.length > 1 ? `${name} (${i + 1})` : name;
-                    streams.push({ name: 'Vavoo', title: `[🔓] ${t} (V2)` as any, url: u, behaviorHints: buildCleanBehaviorHints(defaultHdrs) as any });
+                    const v2Hdrs = entry.headers || defaultHdrs;
+                    streams.push({ name: 'Vavoo', title: `[🔓] ${t} (V2)` as any, url: entry.url, behaviorHints: buildCleanBehaviorHints(v2Hdrs) as any });
                 });
                 play3.forEach((u, i) => {
                     const t = play3.length > 1 ? `${name} (${i + 1})` : name;
-                    streams.push({ name: 'Vavoo', title: `[▶️] ${t} (Play3)` as any, url: u, behaviorHints: buildCleanBehaviorHints(defaultHdrs) as any });
+                    streams.push({ name: 'Vavoo', title: `[▶️] ${t} (Play3)` as any, url: u, behaviorHints: buildCleanBehaviorHints(play3Hdrs) as any });
                 });
             } catch { }
             const store = requestContext.getStore();
@@ -2393,9 +2416,8 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
                 } catch { }
             }
         } else if (vavooUrl) {
-            // Default (no proxy): No-Freeze (auto-refresh) + Clean fallback
-            const store = requestContext.getStore();
-            const currentHost = store?.host || lastRequestHost || 'https://test2.pizzapi.uk';
+            // Default (no proxy): No-Freeze (full HLS proxy + auto-refresh) + Clean fallback
+            const currentHost = getActiveBaseUrl(req as any);
             const noFreezeUrl = `${currentHost}/live/manifest.m3u8?url=${encodeURIComponent(vavooUrl)}`;
             streams.push({
                 name: 'NoFreeze',
@@ -2479,122 +2501,670 @@ let fallbackPosterAbsUrl = TVVOO_FALLBACK_ABS;
 // Path-based: /key1=val1&key2=val2/manifest.json
 // Safe Path-based (recommended): /cfg-it-uk-fr/manifest.json or /cfg-it-uk-fr/free/manifest.json
 
-// --- MANIFEST-ONLY NO-FREEZE MANAGER ---
+// --- FULL HLS PROXY NO-FREEZE MANAGER ---
+const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.au", "net.au", "org.au",
+    "com.br", "com.mx", "com.ar", "com.tr",
+    "co.jp", "ne.jp", "or.jp",
+    "co.kr", "com.cn", "net.cn", "org.cn",
+    "com.eg", "com.sa", "com.ae"
+]);
+
+function isIpOrLocalhostHost(host: string): boolean {
+    const h = (host || "").toLowerCase();
+    if (!h) return true;
+    if (h === "localhost" || h.endsWith(".localhost")) return true;
+    if (h.includes(":")) return true;
+    const parts = h.split(".");
+    return parts.length === 4 && parts.every((p) => {
+        const n = Number(p);
+        return /^\d+$/.test(p) && n >= 0 && n <= 255;
+    });
+}
+
+function getRegistrableDomain(host: string): string | null {
+    const parts = (host || "").toLowerCase().split(".").filter(Boolean);
+    if (parts.length < 2) return null;
+    const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+    if (parts.length >= 3 && TWO_LABEL_PUBLIC_SUFFIXES.has(lastTwo)) {
+        return `${parts[parts.length - 3]}.${lastTwo}`;
+    }
+    return lastTwo;
+}
+
+export function isSameTrustedOrigin(originUrl: string, targetUrl: string): boolean {
+    try {
+        const origin = new URL(originUrl);
+        const target = new URL(targetUrl);
+        if (origin.protocol === "https:" && target.protocol !== "https:") return false;
+        const oHost = origin.hostname.toLowerCase();
+        const tHost = target.hostname.toLowerCase();
+        const oPort = origin.port || (origin.protocol === "https:" ? "443" : "80");
+        const tPort = target.port || (target.protocol === "https:" ? "443" : "80");
+        if (isIpOrLocalhostHost(oHost) || isIpOrLocalhostHost(tHost)) {
+            return oHost === tHost && oPort === tPort && origin.protocol === target.protocol;
+        }
+        if (oHost === tHost && oPort === tPort) return true;
+        const oSite = getRegistrableDomain(oHost);
+        const tSite = getRegistrableDomain(tHost);
+        if (!oSite || !tSite || oSite !== tSite) return false;
+        return oPort === tPort || (origin.protocol === "https:" && target.protocol === "https:");
+    } catch {
+        return false;
+    }
+}
+
+export class UpstreamHttpError extends Error {
+    public readonly status: number;
+    constructor(status: number, message: string) {
+        super(message);
+        this.name = "UpstreamHttpError";
+        this.status = status;
+    }
+}
+
+type LiveResourceKind = "manifest" | "segment" | "key" | "map";
+
+interface SessionCookieEntry {
+    name: string;
+    value: string;
+    domain: string;
+    hostOnly: boolean;
+    path: string;
+    secure: boolean;
+    expiresAt: number;
+}
+
+interface LiveProxiedResource {
+    id: string;
+    upstreamUrl: string;
+    kind: LiveResourceKind;
+    filenameKey: string;
+    relativePath: string;
+    createdAt: number;
+}
+
 interface LiveStreamSession {
+    sessionId: string;
     playUrl: string;
     clientIp: string | null;
     streamUrl: string;
+    effectiveUrl: string;
     baseUrl: string;
+    originUrl: string;
     headers: Record<string, string>;
+    cookies: Map<string, SessionCookieEntry>;
+    resources: Map<string, LiveProxiedResource>;
+    byFilename: Map<string, string>;
+    byRelative: Map<string, string>;
     validUntil: number;
     lastFetchedAt: number;
     lastManifest: string | null;
+    lastManifestProxyBase: string;
     lastManifestTime: number;
     refreshPromise: Promise<LiveStreamSession> | null;
 }
 
+export interface LiveManifestOptions {
+    proxyBase?: string;
+}
+
+export interface LiveResolveResult {
+    url: string;
+    headers?: Record<string, string>;
+    validUntil?: number;
+}
+
+export type LiveResolveFn = (url: string, ip: string | null) => Promise<LiveResolveResult | null>;
+
+export interface ProxiedBinaryResult {
+    kind: "binary";
+    status: number;
+    contentType: string;
+    contentRange?: string;
+    acceptRanges?: string;
+    contentLength?: string;
+    bodyStream: any;
+    bodyBuffer?: Buffer;
+}
+
+export interface ProxiedManifestResult {
+    kind: "manifest";
+    status: number;
+    contentType: string;
+    bodyText: string;
+}
+
+export type ProxiedResourceResult = ProxiedBinaryResult | ProxiedManifestResult;
+
+const SENSITIVE_REQUEST_HEADERS = new Set(["authorization", "cookie"]);
+const MAX_REDIRECTS = 6;
+const MAX_SESSION_RESOURCES = 600;
+
+function deriveBaseUrl(fullUrl: string): string {
+    try {
+        const u = new URL(fullUrl);
+        const lastSlash = u.pathname.lastIndexOf("/");
+        u.pathname = lastSlash >= 0 ? u.pathname.slice(0, lastSlash + 1) : "/";
+        u.search = "";
+        u.hash = "";
+        return u.toString();
+    } catch {
+        const noQuery = fullUrl.split(/[?#]/)[0];
+        const idx = noQuery.lastIndexOf("/");
+        return idx >= 0 ? noQuery.slice(0, idx + 1) : fullUrl;
+    }
+}
+
+function extractFilenameAndRelative(absUrl: string, baseUrl: string): { filenameKey: string; relativePath: string; ext: string } {
+    try {
+        const u = new URL(absUrl);
+        const pathParts = u.pathname.split("/").filter(Boolean);
+        const last = pathParts.length ? pathParts[pathParts.length - 1] : "chunk.ts";
+        const extMatch = last.match(/\.([a-z0-9]{1,6})$/i);
+        const ext = extMatch ? extMatch[1].toLowerCase() : "";
+        let rel = u.pathname;
+        try {
+            const b = new URL(baseUrl);
+            if (u.origin === b.origin && u.pathname.startsWith(b.pathname)) {
+                rel = u.pathname.slice(b.pathname.length);
+            }
+        } catch { }
+        return { filenameKey: last.toLowerCase(), relativePath: rel, ext };
+    } catch {
+        return { filenameKey: "chunk", relativePath: "", ext: "" };
+    }
+}
+
+function parseSetCookieLines(resHeaders: any): string[] {
+    if (!resHeaders) return [];
+    if (typeof resHeaders.raw === "function") {
+        const raw = resHeaders.raw();
+        if (Array.isArray(raw?.["set-cookie"])) return raw["set-cookie"];
+    }
+    if (typeof resHeaders.get === "function") {
+        const single = resHeaders.get("set-cookie");
+        if (single) return [single];
+    }
+    return [];
+}
+
+function looksLikeHtmlOrJsonBody(text: string, contentType: string): boolean {
+    const ct = (contentType || "").toLowerCase();
+    if (ct.includes("text/html") || ct.includes("application/json")) return true;
+    const prefix = (text || "").trimStart().slice(0, 64).toLowerCase();
+    return prefix.startsWith("<!doctype") || prefix.startsWith("<html") || prefix.startsWith("{") || prefix.startsWith("[");
+}
+
+function looksLikeMpegTsBuffer(buf: Buffer): boolean {
+    if (!buf || buf.length < 4) return false;
+    const maxCheck = Math.min(buf.length - 1, 376);
+    for (let i = 0; i <= maxCheck; i++) {
+        if (buf[i] === 0x47 && (i + 188 >= buf.length || buf[i + 188] === 0x47)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 export class LiveManifestManager {
-    private sessions: Map<string, LiveStreamSession> = new Map();
+    private sessionsByKey: Map<string, string> = new Map();
+    private sessionsById: Map<string, LiveStreamSession> = new Map();
 
     constructor() {
         const interval = setInterval(() => this.cleanup(), 10 * 60 * 1000);
-        if (typeof (interval as any).unref === 'function') {
+        if (typeof (interval as any).unref === "function") {
             (interval as any).unref();
         }
     }
 
     private getKey(playUrl: string, clientIp: string | null): string {
-        return `${playUrl}:${clientIp || 'default'}`;
+        return `${playUrl}::${clientIp || "default"}`;
     }
 
     private cleanup(): void {
         const now = Date.now();
-        for (const [k, s] of this.sessions.entries()) {
+        for (const [sid, s] of this.sessionsById.entries()) {
             if (now - s.lastFetchedAt > 45 * 60 * 1000) {
-                this.sessions.delete(k);
+                this.sessionsById.delete(sid);
+                const k = this.getKey(s.playUrl, s.clientIp);
+                if (this.sessionsByKey.get(k) === sid) {
+                    this.sessionsByKey.delete(k);
+                }
             }
         }
+    }
+
+    private captureCookies(session: LiveStreamSession, responseUrl: string, resHeaders: any): void {
+        if (!isSameTrustedOrigin(session.originUrl, responseUrl)) return;
+        const lines = parseSetCookieLines(resHeaders);
+        if (!lines.length) return;
+        let urlObj: URL;
+        try { urlObj = new URL(responseUrl); } catch { return; }
+
+        for (const line of lines) {
+            const parts = String(line || "").split(";").map((s) => s.trim()).filter(Boolean);
+            if (!parts.length) continue;
+            const eqIdx = parts[0].indexOf("=");
+            if (eqIdx <= 0) continue;
+            const name = parts[0].slice(0, eqIdx).trim();
+            const value = parts[0].slice(eqIdx + 1).trim();
+            if (!name) continue;
+
+            let domain = urlObj.hostname.toLowerCase();
+            let hostOnly = true;
+            let cookiePath = "/";
+            let secure = false;
+            let expiresAt = Number.MAX_SAFE_INTEGER;
+
+            for (const attr of parts.slice(1)) {
+                const aEq = attr.indexOf("=");
+                const aKey = (aEq >= 0 ? attr.slice(0, aEq) : attr).trim().toLowerCase();
+                const aVal = aEq >= 0 ? attr.slice(aEq + 1).trim() : "";
+                if (aKey === "domain" && aVal) {
+                    const cleanDom = aVal.replace(/^\./, "").toLowerCase();
+                    if (urlObj.hostname.toLowerCase() === cleanDom || urlObj.hostname.toLowerCase().endsWith(`.${cleanDom}`)) {
+                        domain = cleanDom;
+                        hostOnly = false;
+                    }
+                } else if (aKey === "path" && aVal.startsWith("/")) {
+                    cookiePath = aVal;
+                } else if (aKey === "secure") {
+                    secure = true;
+                } else if (aKey === "max-age") {
+                    const sec = Number(aVal);
+                    if (Number.isFinite(sec)) {
+                        expiresAt = sec <= 0 ? 0 : Date.now() + sec * 1000;
+                    }
+                } else if (aKey === "expires") {
+                    const ts = Date.parse(aVal);
+                    if (!Number.isNaN(ts)) expiresAt = ts;
+                }
+            }
+
+            const key = `${name}@${domain}:${cookiePath}`;
+            if (expiresAt <= Date.now()) {
+                session.cookies.delete(key);
+            } else {
+                session.cookies.set(key, { name, value, domain, hostOnly, path: cookiePath, secure, expiresAt });
+            }
+        }
+    }
+
+    private buildOutboundHeaders(
+        session: LiveStreamSession,
+        targetUrl: string,
+        extraHeaders?: Record<string, string>
+    ): Record<string, string> {
+        const sanitizedBase = sanitizeRequestHeaders({
+            Accept: "*/*",
+            ...session.headers,
+            ...(extraHeaders || {})
+        });
+        if (!sanitizedBase["User-Agent"]) {
+            sanitizedBase["User-Agent"] = VAVOO_TS_UA;
+        }
+        const trusted = isSameTrustedOrigin(session.originUrl, targetUrl);
+        const out: Record<string, string> = {};
+        let explicitCookie = "";
+        for (const [k, v] of Object.entries(sanitizedBase)) {
+            const lower = k.toLowerCase();
+            if (SENSITIVE_REQUEST_HEADERS.has(lower) && !trusted) continue;
+            if (lower === "cookie") {
+                explicitCookie = v;
+                continue;
+            }
+            out[k] = v;
+        }
+
+        if (trusted) {
+            const cookiePairs = new Map<string, string>();
+            if (explicitCookie) {
+                for (const part of explicitCookie.split(";")) {
+                    const idx = part.indexOf("=");
+                    if (idx > 0) {
+                        const ck = part.slice(0, idx).trim();
+                        const cv = part.slice(idx + 1).trim();
+                        if (ck) cookiePairs.set(ck, cv);
+                    }
+                }
+            }
+            let targetObj: URL | null = null;
+            try { targetObj = new URL(targetUrl); } catch { }
+            if (targetObj) {
+                const now = Date.now();
+                const tHost = targetObj.hostname.toLowerCase();
+                const tPath = targetObj.pathname || "/";
+                const isHttps = targetObj.protocol === "https:";
+                for (const [ckey, c] of session.cookies.entries()) {
+                    if (c.expiresAt <= now) {
+                        session.cookies.delete(ckey);
+                        continue;
+                    }
+                    if (c.secure && !isHttps) continue;
+                    const hostMatch = c.hostOnly
+                        ? tHost === c.domain
+                        : (tHost === c.domain || tHost.endsWith(`.${c.domain}`));
+                    if (!hostMatch) continue;
+                    if (!tPath.startsWith(c.path)) continue;
+                    cookiePairs.set(c.name, c.value);
+                }
+            }
+            if (cookiePairs.size > 0) {
+                out["Cookie"] = Array.from(cookiePairs.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+            }
+        }
+        return out;
+    }
+
+    private async fetchWithSafeRedirects(
+        startUrl: string,
+        session: LiveStreamSession,
+        extraHeaders?: Record<string, string>,
+        timeoutMs = 5000
+    ): Promise<{ res: any; finalUrl: string }> {
+        let currentUrl = startUrl;
+        for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            const headers = this.buildOutboundHeaders(session, currentUrl, extraHeaders);
+            const res = await fetch(currentUrl, {
+                headers,
+                agent: getAgent(currentUrl),
+                redirect: "manual",
+                timeout: timeoutMs
+            } as any);
+            this.captureCookies(session, currentUrl, res.headers);
+            const status = Number(res.status || 0);
+            if ([301, 302, 303, 307, 308].includes(status)) {
+                const loc = res.headers?.get?.("location") || res.headers?.get?.("Location");
+                if (!loc) return { res, finalUrl: currentUrl };
+                let nextUrl: URL;
+                try {
+                    nextUrl = new URL(String(loc), currentUrl);
+                } catch {
+                    try { await res.arrayBuffer?.(); } catch { }
+                    throw new UpstreamHttpError(502, "Invalid upstream redirect URL");
+                }
+                if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+                    try { await res.arrayBuffer?.(); } catch { }
+                    throw new UpstreamHttpError(502, "Blocked non-HTTP upstream redirect");
+                }
+                try {
+                    if (res.body && typeof res.body.destroy === "function") res.body.destroy();
+                    else if (typeof res.text === "function") await res.text();
+                } catch { }
+                currentUrl = nextUrl.toString();
+                continue;
+            }
+            return { res, finalUrl: currentUrl };
+        }
+        throw new UpstreamHttpError(502, "Too many upstream redirects");
+    }
+
+    private registerResource(
+        session: LiveStreamSession,
+        upstreamUrl: string,
+        kind: LiveResourceKind
+    ): LiveProxiedResource {
+        const id = crypto
+            .createHash("sha256")
+            .update(`${session.sessionId}|${kind}|${upstreamUrl}`)
+            .digest("hex")
+            .slice(0, 20);
+        const { filenameKey, relativePath } = extractFilenameAndRelative(upstreamUrl, session.baseUrl);
+        const entry: LiveProxiedResource = {
+            id,
+            upstreamUrl,
+            kind,
+            filenameKey,
+            relativePath,
+            createdAt: Date.now()
+        };
+        session.resources.set(id, entry);
+        session.byFilename.set(`${kind}:${filenameKey}`, upstreamUrl);
+        if (relativePath) {
+            session.byRelative.set(`${kind}:${relativePath}`, upstreamUrl);
+        }
+        while (session.resources.size > MAX_SESSION_RESOURCES) {
+            const oldestKey = session.resources.keys().next().value;
+            if (!oldestKey) break;
+            session.resources.delete(oldestKey);
+        }
+        return entry;
+    }
+
+    private formatProxyUrl(session: LiveStreamSession, entry: LiveProxiedResource, proxyBase: string): string {
+        const cleanBase = (proxyBase || "").replace(/\/+$/, "");
+        const { ext } = extractFilenameAndRelative(entry.upstreamUrl, session.baseUrl);
+        let fileName: string;
+        switch (entry.kind) {
+            case "manifest":
+                fileName = "playlist.m3u8";
+                break;
+            case "key":
+                fileName = "key.bin";
+                break;
+            case "map":
+                fileName = `init.${ext || "mp4"}`;
+                break;
+            default:
+                fileName = `seg.${ext || "ts"}`;
+                break;
+        }
+        const pathPart = `/live/proxy/${session.sessionId}/${entry.id}/${fileName}`;
+        return cleanBase ? `${cleanBase}${pathPart}` : pathPart;
     }
 
     public async getLiveManifest(
         playUrl: string,
         clientIp: string | null,
-        resolveFn: (url: string, ip: string | null) => Promise<{ url: string; headers?: Record<string, string>; validUntil?: number } | null>
+        resolveFn: LiveResolveFn,
+        options?: LiveManifestOptions
     ): Promise<string> {
         const key = this.getKey(playUrl, clientIp);
-        let session = this.sessions.get(key);
+        const existingId = this.sessionsByKey.get(key);
+        let session = existingId ? this.sessionsById.get(existingId) : undefined;
         const now = Date.now();
+        const proxyBase = (options?.proxyBase || "").replace(/\/+$/, "");
 
-        // 1. Initial resolution if session does not exist or token has completely expired
         if (!session || session.validUntil <= now) {
             session = await this.refreshSession(session, playUrl, clientIp, resolveFn);
         } else if ((session.validUntil - now) < 5 * 60 * 1000 && !session.refreshPromise) {
-            // 2. Proactive non-blocking background token renewal when < 5 mins left
-            // Does NOT block the current request — player keeps receiving manifests seamlessly
-            this.refreshSession(session, playUrl, clientIp, resolveFn).catch(err => {
+            this.refreshSession(session, playUrl, clientIp, resolveFn).catch((err) => {
                 console.warn(`[LiveManifest] Background token renewal error:`, err?.message);
             });
         }
 
         session.lastFetchedAt = now;
 
-        // 3. Fast throttle for rapid repeated manifest requests (< 1.5 seconds)
-        if (session.lastManifest && (now - session.lastManifestTime) < 1500) {
+        if (
+            session.lastManifest &&
+            (now - session.lastManifestTime) < 1500 &&
+            session.lastManifestProxyBase === proxyBase
+        ) {
             return session.lastManifest;
         }
 
-        const fetchUpstream = async (streamUrl: string, sessionHeaders: Record<string, string>): Promise<string> => {
-            const upstreamHeaders: Record<string, string> = {
-                'Accept': '*/*',
-                ...sanitizeRequestHeaders(sessionHeaders)
-            };
-            if (!upstreamHeaders['User-Agent']) {
-                upstreamHeaders['User-Agent'] = VAVOO_TS_UA;
-            }
-            const res = await fetch(streamUrl, {
-                headers: upstreamHeaders,
-                agent: getAgent(streamUrl),
-                timeout: 3500
-            } as any);
-            if (res.status === 403 || res.status === 401) {
-                throw new Error(`Upstream auth error: ${res.status}`);
+        const attemptFetchManifest = async (activeSession: LiveStreamSession): Promise<string> => {
+            const { res, finalUrl } = await this.fetchWithSafeRedirects(activeSession.streamUrl, activeSession, undefined, 4500);
+            const status = Number(res.status || 0);
+            if (status === 401 || status === 403) {
+                try { await res.text?.(); } catch { }
+                throw new UpstreamHttpError(status, `Upstream auth error: ${status}`);
             }
             if (!res.ok) {
-                throw new Error(`Upstream error: ${res.status}`);
+                try { await res.text?.(); } catch { }
+                throw new UpstreamHttpError(status || 502, `Upstream error: ${status}`);
             }
-            return await res.text();
+            activeSession.effectiveUrl = finalUrl;
+            activeSession.baseUrl = deriveBaseUrl(finalUrl);
+            const ct = String(res.headers?.get?.("content-type") || "").toLowerCase();
+            const buf: Buffer = typeof res.buffer === "function"
+                ? await res.buffer()
+                : Buffer.from(await res.arrayBuffer());
+
+            // Support raw MPEG-TS fallback streams by wrapping in a single-item proxied media playlist
+            if (!ct.includes("mpegurl") && looksLikeMpegTsBuffer(buf)) {
+                const rawEntry = this.registerResource(activeSession, finalUrl, "segment");
+                const rawProxyUrl = this.formatProxyUrl(activeSession, rawEntry, proxyBase);
+                return [
+                    "#EXTM3U",
+                    "#EXT-X-VERSION:3",
+                    "#EXT-X-TARGETDURATION:10",
+                    "#EXTINF:10.0,",
+                    rawProxyUrl
+                ].join("\n");
+            }
+
+            const rawText = buf.toString("utf8");
+            if (looksLikeHtmlOrJsonBody(rawText, ct) || !rawText.trimStart().toUpperCase().startsWith("#EXTM3U")) {
+                throw new UpstreamHttpError(502, "Upstream returned invalid non-HLS response");
+            }
+            return this.rewriteManifest(rawText, activeSession.baseUrl, activeSession, proxyBase);
         };
 
-        let rawM3u8: string;
+        let rewritten: string;
         try {
-            rawM3u8 = await fetchUpstream(session.streamUrl, session.headers);
+            rewritten = await attemptFetchManifest(session);
         } catch (err: any) {
-            console.warn(`[LiveManifest] Upstream fetch issue (${err.message}) for ${redactLogUrl(playUrl).substring(0, 80)}`);
+            const status = err instanceof UpstreamHttpError ? err.status : 0;
+            console.warn(`[LiveManifest] Upstream fetch issue (${err?.message}) for ${redactLogUrl(playUrl).substring(0, 80)}`);
 
-            // If we have an existing recent manifest (< 10 seconds), serve it immediately to prevent player buffer stall!
-            if (session.lastManifest && (now - session.lastManifestTime) < 10000) {
-                if (err.message && (err.message.includes('auth error') || err.message.includes('403') || err.message.includes('401'))) {
-                    this.refreshSession(session, playUrl, clientIp, resolveFn).catch(() => {});
-                }
+            // On auth failure (401/403), NEVER return stale cached manifest — renew immediately once!
+            if (status !== 401 && status !== 403 && session.lastManifest && (now - session.lastManifestTime) < 10000) {
                 return session.lastManifest;
             }
 
-            // Otherwise refresh synchronously
             session = await this.refreshSession(session, playUrl, clientIp, resolveFn);
-            rawM3u8 = await fetchUpstream(session.streamUrl, session.headers);
+            rewritten = await attemptFetchManifest(session);
         }
 
-        const rewritten = this.rewrite(rawM3u8, session.baseUrl);
         session.lastManifest = rewritten;
+        session.lastManifestProxyBase = proxyBase;
         session.lastManifestTime = Date.now();
         return rewritten;
+    }
+
+    public async fetchProxiedResource(
+        sessionId: string,
+        resourceId: string,
+        clientRangeHeader: string | undefined,
+        resolveFn: LiveResolveFn,
+        options?: LiveManifestOptions
+    ): Promise<ProxiedResourceResult> {
+        const session = this.sessionsById.get(sessionId);
+        if (!session) {
+            throw new UpstreamHttpError(404, "Live proxy session expired or not found");
+        }
+        const entry = session.resources.get(resourceId);
+        if (!entry) {
+            throw new UpstreamHttpError(404, "Proxied HLS resource not found in session");
+        }
+
+        const proxyBase = (options?.proxyBase || session.lastManifestProxyBase || "").replace(/\/+$/, "");
+        session.lastFetchedAt = Date.now();
+
+        const extraReqHeaders: Record<string, string> = {};
+        if (clientRangeHeader && entry.kind !== "manifest" && entry.kind !== "key") {
+            extraReqHeaders["Range"] = clientRangeHeader;
+        }
+
+        const executeTarget = async (activeSession: LiveStreamSession, targetUrl: string): Promise<{ res: any; finalUrl: string }> => {
+            return await this.fetchWithSafeRedirects(targetUrl, activeSession, extraReqHeaders, 6500);
+        };
+
+        let activeSession = session;
+        let { res, finalUrl } = await executeTarget(activeSession, entry.upstreamUrl);
+        let status = Number(res.status || 0);
+
+        // If upstream rejected segment/key/variant with 401/403 (token or cookie expired mid-stream), renew ONCE!
+        if (status === 401 || status === 403) {
+            try {
+                if (res.body && typeof res.body.destroy === "function") res.body.destroy();
+            } catch { }
+            activeSession.lastManifest = null;
+            activeSession = await this.refreshSession(activeSession, activeSession.playUrl, activeSession.clientIp, resolveFn);
+
+            // Re-fetch top-level manifest to refresh CDN cookies + new tokenized segment/key paths
+            let refreshedTargetUrl = entry.upstreamUrl;
+            try {
+                const mfResp = await this.fetchWithSafeRedirects(activeSession.streamUrl, activeSession, undefined, 4500);
+                if (mfResp.res.ok) {
+                    activeSession.effectiveUrl = mfResp.finalUrl;
+                    activeSession.baseUrl = deriveBaseUrl(mfResp.finalUrl);
+                    const mfText = await mfResp.res.text();
+                    if (mfText.trimStart().toUpperCase().startsWith("#EXTM3U")) {
+                        activeSession.lastManifest = this.rewriteManifest(mfText, activeSession.baseUrl, activeSession, proxyBase);
+                        activeSession.lastManifestProxyBase = proxyBase;
+                        activeSession.lastManifestTime = Date.now();
+                    }
+                } else {
+                    try { mfResp.res.body?.destroy?.(); } catch { }
+                }
+            } catch { }
+
+            if (entry.kind === "manifest") {
+                refreshedTargetUrl =
+                    activeSession.byRelative.get(`manifest:${entry.relativePath}`) ||
+                    activeSession.byFilename.get(`manifest:${entry.filenameKey}`) ||
+                    activeSession.streamUrl;
+            } else {
+                refreshedTargetUrl =
+                    activeSession.byRelative.get(`${entry.kind}:${entry.relativePath}`) ||
+                    activeSession.byFilename.get(`${entry.kind}:${entry.filenameKey}`) ||
+                    entry.upstreamUrl;
+            }
+
+            const retryOut = await executeTarget(activeSession, refreshedTargetUrl);
+            res = retryOut.res;
+            finalUrl = retryOut.finalUrl;
+            status = Number(res.status || 0);
+        }
+
+        if (status === 401 || status === 403) {
+            try { res.body?.destroy?.(); } catch { }
+            throw new UpstreamHttpError(status, `Upstream proxy resource rejected: HTTP ${status}`);
+        }
+        if (!res.ok && status !== 206) {
+            try { res.body?.destroy?.(); } catch { }
+            throw new UpstreamHttpError(status || 502, `Upstream proxy resource error: HTTP ${status}`);
+        }
+
+        if (entry.kind === "manifest") {
+            const ct = String(res.headers?.get?.("content-type") || "").toLowerCase();
+            const rawText = await res.text();
+            if (looksLikeHtmlOrJsonBody(rawText, ct) || !rawText.trimStart().toUpperCase().startsWith("#EXTM3U")) {
+                throw new UpstreamHttpError(502, "Upstream child playlist is not valid HLS");
+            }
+            const childBaseUrl = deriveBaseUrl(finalUrl);
+            const rewritten = this.rewriteManifest(rawText, childBaseUrl, activeSession, proxyBase);
+            return {
+                kind: "manifest",
+                status: 200,
+                contentType: "application/vnd.apple.mpegurl",
+                bodyText: rewritten
+            };
+        }
+
+        const fallbackCt = entry.kind === "key"
+            ? "application/octet-stream"
+            : (entry.kind === "map" ? "video/mp4" : "video/mp2t");
+        return {
+            kind: "binary",
+            status: status || 200,
+            contentType: String(res.headers?.get?.("content-type") || fallbackCt),
+            contentRange: res.headers?.get?.("content-range") || undefined,
+            acceptRanges: res.headers?.get?.("accept-ranges") || undefined,
+            contentLength: res.headers?.get?.("content-length") || undefined,
+            bodyStream: res.body
+        };
     }
 
     private async refreshSession(
         current: LiveStreamSession | undefined,
         playUrl: string,
         clientIp: string | null,
-        resolveFn: (url: string, ip: string | null) => Promise<{ url: string; headers?: Record<string, string>; validUntil?: number } | null>
+        resolveFn: LiveResolveFn
     ): Promise<LiveStreamSession> {
         if (current?.refreshPromise) {
             return current.refreshPromise;
@@ -2603,33 +3173,43 @@ export class LiveManifestManager {
         const task = (async (): Promise<LiveStreamSession> => {
             const resolved = await resolveFn(playUrl, clientIp);
             if (!resolved || !resolved.url) {
-                throw new Error('Failed to resolve Vavoo stream URL');
+                throw new UpstreamHttpError(502, "Failed to resolve upstream stream URL");
             }
 
             const streamUrl = resolved.url;
-            const lastSlash = streamUrl.lastIndexOf('/');
-            const baseUrl = lastSlash !== -1 ? streamUrl.substring(0, lastSlash + 1) : streamUrl;
+            const baseUrl = deriveBaseUrl(streamUrl);
+            let originUrl = "";
+            try { originUrl = new URL(streamUrl).origin; } catch { }
             const validUntil = resolved.validUntil || (Date.now() + 20 * 60 * 1000);
             const cleanSessionHeaders = sanitizeRequestHeaders(resolved.headers);
             if (Object.keys(cleanSessionHeaders).length === 0) {
-                cleanSessionHeaders['User-Agent'] = VAVOO_TS_UA;
+                cleanSessionHeaders["User-Agent"] = VAVOO_TS_UA;
             }
 
+            const sessionId = current?.sessionId || crypto.randomBytes(12).toString("hex");
             const updated: LiveStreamSession = {
+                sessionId,
                 playUrl,
                 clientIp,
                 streamUrl,
+                effectiveUrl: streamUrl,
                 baseUrl,
+                originUrl,
                 headers: cleanSessionHeaders,
+                cookies: new Map<string, SessionCookieEntry>(),
+                resources: current?.resources || new Map<string, LiveProxiedResource>(),
+                byFilename: new Map<string, string>(),
+                byRelative: new Map<string, string>(),
                 validUntil,
                 lastFetchedAt: Date.now(),
-                lastManifest: current?.lastManifest || null,
-                lastManifestTime: current?.lastManifestTime || 0,
+                lastManifest: null,
+                lastManifestProxyBase: current?.lastManifestProxyBase || "",
+                lastManifestTime: 0,
                 refreshPromise: null
             };
 
             const secLeft = Math.round((validUntil - Date.now()) / 1000);
-            console.log(`[LiveManifest] Session refreshed for ${playUrl} (valid for ~${secLeft}s)`);
+            console.log(`[LiveManifest] Session refreshed for ${redactLogUrl(playUrl).substring(0, 80)} (valid for ~${secLeft}s)`);
             return updated;
         })();
 
@@ -2638,56 +3218,83 @@ export class LiveManifestManager {
         try {
             const res = await task;
             const key = this.getKey(playUrl, clientIp);
-            this.sessions.set(key, res);
+            this.sessionsByKey.set(key, res.sessionId);
+            this.sessionsById.set(res.sessionId, res);
             return res;
         } finally {
             if (current) current.refreshPromise = null;
         }
     }
 
-    private rewrite(raw: string, baseUrl: string): string {
+    private rewriteManifest(
+        raw: string,
+        baseUrl: string,
+        session: LiveStreamSession,
+        proxyBase: string
+    ): string {
         const lines = raw.split(/\r?\n/);
-        return lines.map(line => {
+        let expectVariantUri = false;
+        const resolveAbs = (rawUri: string): string => {
+            if (/^https?:\/\//i.test(rawUri)) return rawUri;
+            try {
+                return new URL(rawUri, baseUrl).toString();
+            } catch {
+                return rawUri;
+            }
+        };
+
+        return lines.map((line) => {
             const trimmed = line.trim();
             if (!trimmed) return line;
-            if (trimmed.startsWith('#')) {
+            if (trimmed.startsWith("#")) {
+                const upper = trimmed.toUpperCase();
+                if (upper.startsWith("#EXT-X-STREAM-INF")) {
+                    expectVariantUri = true;
+                    return line;
+                }
                 if (/\bURI="([^"]+)"/i.test(line)) {
+                    let attrKind: LiveResourceKind = "segment";
+                    if (upper.startsWith("#EXT-X-KEY:")) attrKind = "key";
+                    else if (upper.startsWith("#EXT-X-MAP:")) attrKind = "map";
+                    else if (upper.startsWith("#EXT-X-MEDIA:") || upper.startsWith("#EXT-X-I-FRAME-STREAM-INF:")) attrKind = "manifest";
+
                     return line.replace(/(\bURI=")([^"]+)(")/gi, (_m, p1, uriVal, p3) => {
-                        if (/^https?:\/\//i.test(uriVal)) return `${p1}${uriVal}${p3}`;
-                        try {
-                            return `${p1}${new URL(uriVal, baseUrl).toString()}${p3}`;
-                        } catch {
-                            return `${p1}${uriVal}${p3}`;
-                        }
+                        const abs = resolveAbs(uriVal);
+                        if (!/^https?:\/\//i.test(abs)) return `${p1}${uriVal}${p3}`;
+                        const reg = this.registerResource(session, abs, attrKind);
+                        return `${p1}${this.formatProxyUrl(session, reg, proxyBase)}${p3}`;
                     });
                 }
                 return line;
             }
-            if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+
+            const abs = resolveAbs(trimmed);
+            if (!/^https?:\/\//i.test(abs)) {
+                expectVariantUri = false;
                 return line;
             }
-            try {
-                return new URL(trimmed, baseUrl).toString();
-            } catch {
-                return line;
-            }
-        }).join('\n');
+            const isPlaylistTarget = expectVariantUri || /\.m3u8?(?:$|[?#])/i.test(abs);
+            expectVariantUri = false;
+            const reg = this.registerResource(session, abs, isPlaylistTarget ? "manifest" : "segment");
+            return this.formatProxyUrl(session, reg, proxyBase);
+        }).join("\n");
     }
 }
 
 const liveManifestManager = new LiveManifestManager();
 
-// --- END MANIFEST-ONLY NO-FREEZE MANAGER ---
+// --- END FULL HLS PROXY NO-FREEZE MANAGER ---
 
-// Live M3U8 Manifest Proxy Endpoint (Auto token renewal, 0% video bandwidth)
+// Live M3U8 Manifest Proxy Endpoint (Full HLS proxy + auto token renewal)
 app.get(['/live/manifest.m3u8', '/:cfg/live/manifest.m3u8', '/cfg-:cfg/live/manifest.m3u8'], async (req: Request, res: Response) => {
     const playUrl = String(req.query.url || '');
     if (!playUrl) {
         return res.status(400).send('Missing url parameter');
     }
     const clientIp = getClientIpFromReq(req);
+    const proxyBase = getActiveBaseUrl(req);
     try {
-        const m3u8 = await liveManifestManager.getLiveManifest(playUrl, clientIp, resolveVavooCleanUrl);
+        const m3u8 = await liveManifestManager.getLiveManifest(playUrl, clientIp, resolveVavooCleanUrl, { proxyBase });
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.setHeader('Pragma', 'no-cache');
@@ -2696,13 +3303,47 @@ app.get(['/live/manifest.m3u8', '/:cfg/live/manifest.m3u8', '/cfg-:cfg/live/mani
         res.send(m3u8);
     } catch (err: any) {
         console.error('[LiveManifest] Error serving live manifest:', err?.message);
-        try {
-            const resolved = await resolveVavooCleanUrl(playUrl, clientIp);
-            if (resolved?.url) {
-                return res.redirect(302, resolved.url);
-            }
-        } catch {}
-        res.status(500).send('Error generating live stream manifest');
+        const status = err instanceof UpstreamHttpError ? err.status : 502;
+        res.status(status).send(err?.message || 'Error generating live stream manifest');
+    }
+});
+
+// Live HLS Proxy Resource Endpoint (child playlists, #EXT-X-KEY encryption keys, #EXT-X-MAP init, and segments)
+app.get(['/live/proxy/:sid/:rid/:file', '/:cfg/live/proxy/:sid/:rid/:file', '/cfg-:cfg/live/proxy/:sid/:rid/:file'], async (req: Request, res: Response) => {
+    const sid = String(req.params.sid || '');
+    const rid = String(req.params.rid || '');
+    if (!sid || !rid) {
+        return res.status(400).send('Missing proxy resource identifier');
+    }
+    const proxyBase = getActiveBaseUrl(req);
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    try {
+        const result = await liveManifestManager.fetchProxiedResource(sid, rid, rangeHeader, resolveVavooCleanUrl, { proxyBase });
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        if (result.kind === "manifest") {
+            res.setHeader('Content-Type', result.contentType);
+            return res.status(result.status).send(result.bodyText);
+        }
+        res.status(result.status);
+        res.setHeader('Content-Type', result.contentType);
+        if (result.contentRange) res.setHeader('Content-Range', result.contentRange);
+        if (result.acceptRanges) res.setHeader('Accept-Ranges', result.acceptRanges);
+        if (result.contentLength) res.setHeader('Content-Length', result.contentLength);
+        if (result.bodyStream && typeof result.bodyStream.pipe === "function") {
+            result.bodyStream.on("error", () => {
+                if (!res.headersSent) res.status(502);
+                res.end();
+            });
+            return result.bodyStream.pipe(res);
+        }
+        if (result.bodyBuffer) {
+            return res.send(result.bodyBuffer);
+        }
+        return res.end();
+    } catch (err: any) {
+        const status = err instanceof UpstreamHttpError ? err.status : 502;
+        res.status(status).send(err?.message || 'Proxy resource error');
     }
 });
 
@@ -3469,6 +4110,10 @@ if (DO_SCHEDULE_REFRESH) {
 }
 
 // Export for testing/embedding without starting the server
+export function closeAddonHttpAgents(): void {
+    try { httpAgent.destroy(); } catch {}
+    try { httpsAgent.destroy(); } catch {}
+}
 export { app, router, builder };
 
 // Only start listening when executed directly (not when required as a module)
