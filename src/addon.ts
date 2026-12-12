@@ -38,6 +38,17 @@ import { getProxyConfig } from './proxy';
 // EPG support (can be disabled via env)
 import { EPGService } from './epg/service';
 import { normalizeChannelName } from './epg/nameMap';
+import {
+    AudioExtractionEngine,
+    AudioExtractionError,
+    AudioSessionState,
+    AudioSourceName,
+    HlsKeyInfo,
+    RegisteredResourceMeta,
+    createInitialAudioSessionState,
+    logAudioEvent,
+    readBoundedManifestOrProbeStream,
+} from './audio';
 
 
 // Hardening: log and survive unexpected errors
@@ -913,32 +924,6 @@ async function withCatalogFetchSlot<T>(fn: () => Promise<T>): Promise<T> {
 // Same Vavoo backend is served by several frontends; tried in order.
 const LIVE2_BASES = ['https://vavoo.to', 'https://voltop.net', 'https://vavoo.net'];
 const RESOLVE_BASES = ['https://voltop.net', 'https://vavoo.net', 'https://kool.to', 'https://kool.ws', 'https://vavoo.to'];
-const V2_BASES = ['https://voltop.net', 'https://vavoo.net', 'https://kool.to', 'https://kool.ws', 'https://geil.to'];
-// Unsigned v2 API: GET /live/resolve?url=<base>/live/play/<play3 id>
-async function resolveVavooV2(play3Url: string): Promise<{ url: string; headers?: Record<string, string> } | null> {
-    const id = play3Url.match(/\/live2\/play3\/(\d+)/)?.[1];
-    if (!id) return null;
-    for (const base of V2_BASES) {
-        try {
-            const r = await fetch(`${base}/live/resolve?url=${encodeURIComponent(`${base}/live/play/${id}`)}`, { headers: { 'User-Agent': 'MediaHubMX/2' }, timeout: 5000 } as any);
-            if (!r.ok) continue;
-            const j: any = await r.json();
-            if (j && typeof j.url === 'string' && j.url.startsWith('http')) {
-                const extraHdrs = sanitizeRequestHeaders(j.headers);
-                return {
-                    url: j.url,
-                    headers: {
-                        'User-Agent': VAVOO_API_UA,
-                        'Referer': 'https://vavoo.to/',
-                        'Origin': 'https://vavoo.to',
-                        ...extraHdrs
-                    }
-                };
-            }
-        } catch { }
-    }
-    return null;
-}
 
 // Public Vavoo index: each entry has a direct play3 HLS link (no signature needed).
 let live2Cache: { at: number; items: any[] } | null = null;
@@ -1017,20 +1002,6 @@ async function ensureInitialCatalogsReady(): Promise<void> {
         });
     }
     await bootReadyPromise;
-}
-
-async function play3UrlsFor(cid: string, baseName: string): Promise<string[]> {
-    const c = SUPPORTED_COUNTRIES.find(x => x.id === cid);
-    if (!c) return [];
-    const groupSet = new Set(getCountryGroupCandidates(c).map(g => g.trim().toLowerCase()));
-    const key = cleanupChannelName(baseName).toUpperCase();
-    const out: string[] = [];
-    for (const it of await getLive2Index()) {
-        const url = String(it?.url || '');
-        if (!/\/live2\/play3\//.test(url) || !groupSet.has(String(it?.group || '').trim().toLowerCase())) continue;
-        if (cleanupChannelName(String(it?.name || '')).toUpperCase() === key && !out.includes(url)) out.push(url);
-    }
-    return out;
 }
 
 async function getOrFetchCountryCatalog(cid: string): Promise<any[]> {
@@ -2292,7 +2263,59 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
                 }
             } catch { }
         }
-        // If group: build streams from all URLs that match this base channel name in the selected country
+        const appendAudioStreamsForTarget = async (
+            streamsOut: Stream[],
+            targetPlayUrl: string,
+            itemLabel: string,
+            targetClientIp: string | null,
+            indexSuffix = ''
+        ) => {
+            const currentHost = getActiveBaseUrl(req as any);
+            const suffix = indexSuffix ? ` (${indexSuffix})` : '';
+            const upstreamForNoFreeze = (mfUrl && mfPsw)
+                ? buildUserProxyUrl(targetPlayUrl)
+                : (isProxyEnabled() ? wrapStreamUrl(targetPlayUrl) : targetPlayUrl);
+
+            // 1. NoFreeze Audio (always routed through unified Audio Extraction Engine)
+            const noFreezeAudioUrl = `${currentHost}/live/audio/nofreeze/manifest.m3u8?url=${encodeURIComponent(upstreamForNoFreeze)}`;
+            streamsOut.push({
+                name: 'SONIX Audio',
+                title: `SONIX | NoFreeze Audio${suffix}` as any,
+                url: noFreezeAudioUrl,
+                behaviorHints: buildCleanBehaviorHints(noFreezeHdrs) as any
+            });
+
+            // 2. Vavoo Clean Audio (resolved via resolveVavooCleanUrl, NEVER bypassed directly to Stremio)
+            try {
+                const resolved = await resolveVavooCleanUrl(targetPlayUrl, targetClientIp);
+                if (resolved && resolved.url) {
+                    liveManifestManager.seedResolvedSession('clean', targetPlayUrl, targetClientIp, resolved);
+                    const cleanAudioUrl = `${currentHost}/live/audio/clean/manifest.m3u8?url=${encodeURIComponent(targetPlayUrl)}`;
+                    streamsOut.push({
+                        name: 'SONIX Audio',
+                        title: `SONIX | Vavoo Clean Audio${suffix}` as any,
+                        url: cleanAudioUrl,
+                        behaviorHints: buildCleanBehaviorHints(noFreezeHdrs) as any
+                    });
+                } else {
+                    logAudioEvent({
+                        source: 'clean',
+                        stage: 'resolve',
+                        status: 'failed',
+                        reason: `Vavoo Clean resolve returned empty for ${itemLabel}`,
+                    });
+                }
+            } catch (err: any) {
+                logAudioEvent({
+                    source: 'clean',
+                    stage: 'resolve',
+                    status: 'failed',
+                    reason: err?.message || `Vavoo Clean resolve failed for ${itemLabel}`,
+                });
+            }
+        };
+
+        // If group: build audio-only streams from NoFreeze and Vavoo Clean for matching channel entries (V2 and Play3 excluded)
         if (isGroup) {
             const cid = groupCid;
             const items = await getOrFetchCountryCatalog(cid);
@@ -2300,79 +2323,14 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
             const matches = items.filter(it => cleanupChannelName(it.name) === baseName);
             const streams: Stream[] = [];
             const clientIp = getClientIpFromReq(req as any) || lastIpByStreamId.get(id)?.ip || null;
-            const defaultHdrs = { 'User-Agent': VAVOO_API_UA, 'Referer': 'https://vavoo.to/', 'Origin': 'https://vavoo.to' } as Record<string, string>;
             for (let i = 0; i < matches.length; i++) {
                 const it = matches[i];
                 const title = matches.length > 1 ? `${name} (${i + 1})` : name;
-                // Mode 1: MFP proxy → Proxy (+ optional Clean)
-                if (mfUrl && mfPsw) {
-                    const proxied = buildUserProxyUrl(it.url);
-                    streams.push({ name: 'Proxy', title: `[🛰️] ${title}` as any, url: proxied });
-                    if (showClean) {
-                        try {
-                            const resolved = await resolveVavooCleanUrl(it.url, clientIp);
-                            if (resolved) {
-                                const hdrs = resolved.headers || defaultHdrs;
-                                streams.push({ name: 'Vavoo', title: `[🏠] ${title}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
-                            }
-                        } catch { }
-                    }
-                } else if (isProxyEnabled()) {
-                    const proxied = wrapStreamUrl(it.url);
-                    streams.push({ name: 'Proxy', title: `[🛰️] ${title}` as any, url: proxied });
-                    if (showClean) {
-                        try {
-                            const resolved = await resolveVavooCleanUrl(it.url, clientIp);
-                            if (resolved) {
-                                const hdrs = resolved.headers || defaultHdrs;
-                                streams.push({ name: 'Vavoo', title: `[🏠] ${title}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
-                            }
-                        } catch { }
-                    }
-                } else {
-                    // Default (no proxy): No-Freeze (full HLS proxy + auto-refresh) + Clean fallback
-                    const currentHost = getActiveBaseUrl(req as any);
-                    const noFreezeUrl = `${currentHost}/live/manifest.m3u8?url=${encodeURIComponent(it.url)}`;
-                    streams.push({
-                        name: 'NoFreeze',
-                        title: `[⚡] ${title} (No-Freeze)` as any,
-                        url: noFreezeUrl,
-                        behaviorHints: buildCleanBehaviorHints(noFreezeHdrs) as any
-                    });
-                    try {
-                        const resolved = await resolveVavooCleanUrl(it.url, clientIp);
-                        if (resolved) {
-                            const hdrs = resolved.headers || defaultHdrs;
-                            streams.push({ name: 'Vavoo', title: `[🏠] ${title} (Clean)`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
-                        }
-                    } catch { }
-                }
+                await appendAudioStreamsForTarget(streams, it.url, title, clientIp, matches.length > 1 ? String(i + 1) : '');
             }
-            // Extra fallback: direct play3 links from the public live2 index
-            try {
-                const play3 = await play3UrlsFor(cid, baseName);
-                const play3Hdrs = { 'User-Agent': VAVOO_TS_UA, 'Referer': 'https://vavoo.to/', 'Origin': 'https://vavoo.to' } as Record<string, string>;
-                // Cap V2 so a slow mirror never delays NoFreeze/Clean
-                const v2 = await Promise.race([
-                    Promise.all(play3.map(u => resolveVavooV2(u).catch(() => null))),
-                    new Promise<Array<{ url: string; headers?: Record<string, string> } | null>>(r => setTimeout(() => r([]), 6000)),
-                ]);
-                v2.forEach((entry, i) => {
-                    if (!entry || !entry.url) return;
-                    const t = play3.length > 1 ? `${name} (${i + 1})` : name;
-                    const v2Hdrs = entry.headers || defaultHdrs;
-                    streams.push({ name: 'Vavoo', title: `[🔓] ${t} (V2)` as any, url: entry.url, behaviorHints: buildCleanBehaviorHints(v2Hdrs) as any });
-                });
-                play3.forEach((u, i) => {
-                    const t = play3.length > 1 ? `${name} (${i + 1})` : name;
-                    streams.push({ name: 'Vavoo', title: `[▶️] ${t} (Play3)` as any, url: u, behaviorHints: buildCleanBehaviorHints(play3Hdrs) as any });
-                });
-            } catch { }
-            const store = requestContext.getStore();
-            const currentReqUrl = store?.url || lastRequestUrl || '';
             return { streams };
         }
-        // Single stream mode: return all stream types for this vavoo URL
+        // Single stream mode: NoFreeze Audio + Vavoo Clean Audio only (V2 and Play3 excluded)
         const streams: Stream[] = [];
         let clientIp = getClientIpFromReq(req as any);
         if (!clientIp) clientIp = lastIpByStreamId.get(id)?.ip || null;
@@ -2387,56 +2345,11 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
         for (const [k, v] of Array.from(lastCfgByStreamId.entries())) {
             if (now - v.ts > 120000) lastCfgByStreamId.delete(k);
         }
-        const defaultHdrs = { 'User-Agent': VAVOO_API_UA, 'Referer': 'https://vavoo.to/', 'Origin': 'https://vavoo.to' } as Record<string, string>;
-        // Mode 1: MFP proxy → Proxy (+ optional Clean)
-        if (vavooUrl && mfUrl && mfPsw) {
-            const proxied = buildUserProxyUrl(vavooUrl);
-            streams.push({ name: 'Proxy', title: `[🛰️] ${name}` as any, url: proxied });
-            if (showClean) {
-                vdbg('STREAM', { name, vavooUrl, clientIp });
-                try {
-                    const resolved = await resolveVavooCleanUrl(vavooUrl, clientIp);
-                    if (resolved) {
-                        const hdrs = resolved.headers || defaultHdrs;
-                        streams.push({ name: 'Vavoo', title: `[🏠] ${name}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
-                    }
-                } catch { }
-            }
-        } else if (isProxyEnabled() && vavooUrl) {
-            const proxied = wrapStreamUrl(vavooUrl);
-            streams.push({ name: 'Proxy', title: `[🛰️] ${name}` as any, url: proxied });
-            if (showClean) {
-                vdbg('STREAM', { name, vavooUrl, clientIp });
-                try {
-                    const resolved = await resolveVavooCleanUrl(vavooUrl, clientIp);
-                    if (resolved) {
-                        const hdrs = resolved.headers || defaultHdrs;
-                        streams.push({ name: 'Vavoo', title: `[🏠] ${name}`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
-                    }
-                } catch { }
-            }
-        } else if (vavooUrl) {
-            // Default (no proxy): No-Freeze (full HLS proxy + auto-refresh) + Clean fallback
-            const currentHost = getActiveBaseUrl(req as any);
-            const noFreezeUrl = `${currentHost}/live/manifest.m3u8?url=${encodeURIComponent(vavooUrl)}`;
-            streams.push({
-                name: 'NoFreeze',
-                title: `[⚡] ${name} (No-Freeze)` as any,
-                url: noFreezeUrl,
-                behaviorHints: buildCleanBehaviorHints(noFreezeHdrs) as any
-            });
+        if (vavooUrl) {
             vdbg('STREAM', { name, vavooUrl, clientIp });
-            try {
-                const resolved = await resolveVavooCleanUrl(vavooUrl, clientIp);
-                if (resolved) {
-                    const hdrs = resolved.headers || defaultHdrs;
-                    streams.push({ name: 'Vavoo', title: `[🏠] ${name} (Clean)`, url: resolved.url, behaviorHints: buildCleanBehaviorHints(hdrs) as any });
-                }
-            } catch { }
+            await appendAudioStreamsForTarget(streams, vavooUrl, name, clientIp);
         }
 
-        const store = requestContext.getStore();
-        const currentReqUrl = store?.url || lastRequestUrl || '';
         return { streams };
     } catch (e) {
         console.error('Stream error:', e);
@@ -2583,10 +2496,15 @@ interface LiveProxiedResource {
     filenameKey: string;
     relativePath: string;
     createdAt: number;
+    keyInfo?: HlsKeyInfo;
+    initResourceId?: string;
+    mediaSequence?: number;
+    isContinuousRawStream?: boolean;
 }
 
 interface LiveStreamSession {
     sessionId: string;
+    source: AudioSourceName;
     playUrl: string;
     clientIp: string | null;
     streamUrl: string;
@@ -2604,10 +2522,12 @@ interface LiveStreamSession {
     lastManifestProxyBase: string;
     lastManifestTime: number;
     refreshPromise: Promise<LiveStreamSession> | null;
+    audioState: AudioSessionState;
 }
 
 export interface LiveManifestOptions {
     proxyBase?: string;
+    source?: AudioSourceName;
 }
 
 export interface LiveResolveResult {
@@ -2627,6 +2547,7 @@ export interface ProxiedBinaryResult {
     contentLength?: string;
     bodyStream: any;
     bodyBuffer?: Buffer;
+    cleanup?: () => void;
 }
 
 export interface ProxiedManifestResult {
@@ -2708,6 +2629,8 @@ function looksLikeMpegTsBuffer(buf: Buffer): boolean {
     return false;
 }
 
+const audioEngine = new AudioExtractionEngine();
+
 export class LiveManifestManager {
     private sessionsByKey: Map<string, string> = new Map();
     private sessionsById: Map<string, LiveStreamSession> = new Map();
@@ -2719,16 +2642,68 @@ export class LiveManifestManager {
         }
     }
 
-    private getKey(playUrl: string, clientIp: string | null): string {
-        return `${playUrl}::${clientIp || "default"}`;
+    private getKey(source: AudioSourceName, playUrl: string, clientIp: string | null): string {
+        return `${source}::${playUrl}::${clientIp || "default"}`;
+    }
+
+    public getSessionSource(sessionId: string): AudioSourceName | undefined {
+        return this.sessionsById.get(sessionId)?.source;
+    }
+
+    public seedResolvedSession(
+        source: AudioSourceName,
+        playUrl: string,
+        clientIp: string | null,
+        resolved: LiveResolveResult
+    ): string {
+        const key = this.getKey(source, playUrl, clientIp);
+        const existingId = this.sessionsByKey.get(key);
+        const existing = existingId ? this.sessionsById.get(existingId) : undefined;
+        const streamUrl = resolved.url;
+        const baseUrl = deriveBaseUrl(streamUrl);
+        let originUrl = "";
+        try { originUrl = new URL(streamUrl).origin; } catch { }
+        const validUntil = resolved.validUntil || (Date.now() + 20 * 60 * 1000);
+        const cleanSessionHeaders = sanitizeRequestHeaders(resolved.headers);
+        if (Object.keys(cleanSessionHeaders).length === 0) {
+            cleanSessionHeaders["User-Agent"] = VAVOO_TS_UA;
+        }
+
+        const sessionId = existing?.sessionId || crypto.randomBytes(12).toString("hex");
+        const session: LiveStreamSession = {
+            sessionId,
+            source,
+            playUrl,
+            clientIp,
+            streamUrl,
+            effectiveUrl: streamUrl,
+            baseUrl,
+            originUrl,
+            headers: cleanSessionHeaders,
+            cookies: new Map<string, SessionCookieEntry>(),
+            resources: existing?.resources || new Map<string, LiveProxiedResource>(),
+            byFilename: new Map<string, string>(),
+            byRelative: new Map<string, string>(),
+            validUntil,
+            lastFetchedAt: Date.now(),
+            lastManifest: null,
+            lastManifestProxyBase: existing?.lastManifestProxyBase || "",
+            lastManifestTime: 0,
+            refreshPromise: null,
+            audioState: existing?.audioState || createInitialAudioSessionState(source),
+        };
+        this.sessionsByKey.set(key, sessionId);
+        this.sessionsById.set(sessionId, session);
+        return sessionId;
     }
 
     private cleanup(): void {
         const now = Date.now();
         for (const [sid, s] of this.sessionsById.entries()) {
             if (now - s.lastFetchedAt > 45 * 60 * 1000) {
+                s.audioState.keyCache.clear();
                 this.sessionsById.delete(sid);
-                const k = this.getKey(s.playUrl, s.clientIp);
+                const k = this.getKey(s.source, s.playUrl, s.clientIp);
                 if (this.sessionsByKey.get(k) === sid) {
                     this.sessionsByKey.delete(k);
                 }
@@ -2890,7 +2865,8 @@ export class LiveManifestManager {
                     throw new UpstreamHttpError(502, "Blocked non-HTTP upstream redirect");
                 }
                 try {
-                    if (res.body && typeof res.body.destroy === "function") res.body.destroy();
+                    const bodyAny = res.body as any;
+                    if (bodyAny && typeof bodyAny.destroy === "function") bodyAny.destroy();
                     else if (typeof res.text === "function") await res.text();
                 } catch { }
                 currentUrl = nextUrl.toString();
@@ -2904,7 +2880,8 @@ export class LiveManifestManager {
     private registerResource(
         session: LiveStreamSession,
         upstreamUrl: string,
-        kind: LiveResourceKind
+        kind: LiveResourceKind,
+        meta?: RegisteredResourceMeta
     ): LiveProxiedResource {
         const id = crypto
             .createHash("sha256")
@@ -2912,13 +2889,18 @@ export class LiveManifestManager {
             .digest("hex")
             .slice(0, 20);
         const { filenameKey, relativePath } = extractFilenameAndRelative(upstreamUrl, session.baseUrl);
+        const existing = session.resources.get(id);
         const entry: LiveProxiedResource = {
             id,
             upstreamUrl,
             kind,
             filenameKey,
             relativePath,
-            createdAt: Date.now()
+            createdAt: existing?.createdAt || Date.now(),
+            keyInfo: meta?.keyInfo || existing?.keyInfo,
+            initResourceId: meta?.initResourceId || existing?.initResourceId,
+            mediaSequence: typeof meta?.mediaSequence === "number" ? meta.mediaSequence : existing?.mediaSequence,
+            isContinuousRawStream: existing?.isContinuousRawStream,
         };
         session.resources.set(id, entry);
         session.byFilename.set(`${kind}:${filenameKey}`, upstreamUrl);
@@ -2933,7 +2915,7 @@ export class LiveManifestManager {
         return entry;
     }
 
-    private formatProxyUrl(session: LiveStreamSession, entry: LiveProxiedResource, proxyBase: string): string {
+    private formatProxyUrl(session: LiveStreamSession, entry: { id: string; upstreamUrl: string; kind: LiveResourceKind }, proxyBase: string): string {
         const cleanBase = (proxyBase || "").replace(/\/+$/, "");
         const { ext } = extractFilenameAndRelative(entry.upstreamUrl, session.baseUrl);
         let fileName: string;
@@ -2961,17 +2943,18 @@ export class LiveManifestManager {
         resolveFn: LiveResolveFn,
         options?: LiveManifestOptions
     ): Promise<string> {
-        const key = this.getKey(playUrl, clientIp);
+        const source: AudioSourceName = options?.source || "nofreeze";
+        const key = this.getKey(source, playUrl, clientIp);
         const existingId = this.sessionsByKey.get(key);
         let session = existingId ? this.sessionsById.get(existingId) : undefined;
         const now = Date.now();
         const proxyBase = (options?.proxyBase || "").replace(/\/+$/, "");
 
         if (!session || session.validUntil <= now) {
-            session = await this.refreshSession(session, playUrl, clientIp, resolveFn);
+            session = await this.refreshSession(session, source, playUrl, clientIp, resolveFn);
         } else if ((session.validUntil - now) < 5 * 60 * 1000 && !session.refreshPromise) {
-            this.refreshSession(session, playUrl, clientIp, resolveFn).catch((err) => {
-                console.warn(`[LiveManifest] Background token renewal error:`, err?.message);
+            this.refreshSession(session, source, playUrl, clientIp, resolveFn).catch((err) => {
+                console.warn(`[LiveManifest] Background token renewal error (${source}):`, err?.message);
             });
         }
 
@@ -2989,24 +2972,32 @@ export class LiveManifestManager {
             const { res, finalUrl } = await this.fetchWithSafeRedirects(activeSession.streamUrl, activeSession, undefined, 4500);
             const status = Number(res.status || 0);
             if (status === 401 || status === 403) {
-                try { await res.text?.(); } catch { }
+                try { res.body?.destroy?.(); await res.text?.(); } catch { }
                 throw new UpstreamHttpError(status, `Upstream auth error: ${status}`);
             }
             if (!res.ok) {
-                try { await res.text?.(); } catch { }
+                try { res.body?.destroy?.(); await res.text?.(); } catch { }
                 throw new UpstreamHttpError(status || 502, `Upstream error: ${status}`);
             }
             activeSession.effectiveUrl = finalUrl;
             activeSession.baseUrl = deriveBaseUrl(finalUrl);
             const ct = String(res.headers?.get?.("content-type") || "").toLowerCase();
-            const buf: Buffer = typeof res.buffer === "function"
-                ? await res.buffer()
-                : Buffer.from(await res.arrayBuffer());
 
-            // Support raw MPEG-TS fallback streams by wrapping in a single-item proxied media playlist
-            if (!ct.includes("mpegurl") && looksLikeMpegTsBuffer(buf)) {
+            const probed = await readBoundedManifestOrProbeStream(res, activeSession.source, ct);
+
+            // Support raw MPEG-TS / ADTS / MP3 fallback streams via bounded probe + streaming audio extractor
+            if (probed.kind === "raw-stream") {
                 const rawEntry = this.registerResource(activeSession, finalUrl, "segment");
+                rawEntry.isContinuousRawStream = true;
+                activeSession.audioState.manifestKind = "raw-stream";
                 const rawProxyUrl = this.formatProxyUrl(activeSession, rawEntry, proxyBase);
+                logAudioEvent({
+                    source: activeSession.source,
+                    stage: "manifest",
+                    manifestType: "raw-stream",
+                    segmentType: probed.rawFormat,
+                    status: "ok",
+                });
                 return [
                     "#EXTM3U",
                     "#EXT-X-VERSION:3",
@@ -3016,9 +3007,15 @@ export class LiveManifestManager {
                 ].join("\n");
             }
 
-            const rawText = buf.toString("utf8");
+            const rawText = probed.rawText || "";
             if (looksLikeHtmlOrJsonBody(rawText, ct) || !rawText.trimStart().toUpperCase().startsWith("#EXTM3U")) {
-                throw new UpstreamHttpError(502, "Upstream returned invalid non-HLS response");
+                throw new AudioExtractionError(
+                    activeSession.source,
+                    "UNSUPPORTED_FORMAT",
+                    "Upstream returned invalid non-HLS response",
+                    502,
+                    "manifest"
+                );
             }
             return this.rewriteManifest(rawText, activeSession.baseUrl, activeSession, proxyBase);
         };
@@ -3027,15 +3024,26 @@ export class LiveManifestManager {
         try {
             rewritten = await attemptFetchManifest(session);
         } catch (err: any) {
-            const status = err instanceof UpstreamHttpError ? err.status : 0;
-            console.warn(`[LiveManifest] Upstream fetch issue (${err?.message}) for ${redactLogUrl(playUrl).substring(0, 80)}`);
+            const status = (err instanceof UpstreamHttpError || err instanceof AudioExtractionError) ? err.status : 0;
+            console.warn(`[LiveManifest] Upstream fetch issue (${err?.message}) for ${source} ${redactLogUrl(playUrl).substring(0, 80)}`);
+
+            // Do not silently hide unsupported format / encryption / no-audio errors behind stale caches
+            if (err instanceof AudioExtractionError) {
+                logAudioEvent({
+                    source,
+                    stage: err.stage,
+                    status: "failed",
+                    reason: err.message,
+                });
+                throw err;
+            }
 
             // On auth failure (401/403), NEVER return stale cached manifest — renew immediately once!
             if (status !== 401 && status !== 403 && session.lastManifest && (now - session.lastManifestTime) < 10000) {
                 return session.lastManifest;
             }
 
-            session = await this.refreshSession(session, playUrl, clientIp, resolveFn);
+            session = await this.refreshSession(session, source, playUrl, clientIp, resolveFn);
             rewritten = await attemptFetchManifest(session);
         }
 
@@ -3083,7 +3091,7 @@ export class LiveManifestManager {
                 if (res.body && typeof res.body.destroy === "function") res.body.destroy();
             } catch { }
             activeSession.lastManifest = null;
-            activeSession = await this.refreshSession(activeSession, activeSession.playUrl, activeSession.clientIp, resolveFn);
+            activeSession = await this.refreshSession(activeSession, activeSession.source, activeSession.playUrl, activeSession.clientIp, resolveFn);
 
             // Re-fetch top-level manifest to refresh CDN cookies + new tokenized segment/key paths
             let refreshedTargetUrl = entry.upstreamUrl;
@@ -3134,7 +3142,13 @@ export class LiveManifestManager {
             const ct = String(res.headers?.get?.("content-type") || "").toLowerCase();
             const rawText = await res.text();
             if (looksLikeHtmlOrJsonBody(rawText, ct) || !rawText.trimStart().toUpperCase().startsWith("#EXTM3U")) {
-                throw new UpstreamHttpError(502, "Upstream child playlist is not valid HLS");
+                throw new AudioExtractionError(
+                    activeSession.source,
+                    "UNSUPPORTED_FORMAT",
+                    "Upstream child playlist is not valid HLS",
+                    502,
+                    "manifest"
+                );
             }
             const childBaseUrl = deriveBaseUrl(finalUrl);
             const rewritten = this.rewriteManifest(rawText, childBaseUrl, activeSession, proxyBase);
@@ -3146,22 +3160,70 @@ export class LiveManifestManager {
             };
         }
 
-        const fallbackCt = entry.kind === "key"
-            ? "application/octet-stream"
-            : (entry.kind === "map" ? "video/mp4" : "video/mp2t");
+        if (entry.kind === "key") {
+            return {
+                kind: "binary",
+                status: status || 200,
+                contentType: String(res.headers?.get?.("content-type") || "application/octet-stream"),
+                bodyStream: res.body
+            };
+        }
+
+        const fetchKeyBuffer = async (keyInfo: HlsKeyInfo): Promise<Buffer> => {
+            if (!keyInfo.keyResourceId || !keyInfo.keyUpstreamUrl) {
+                throw new AudioExtractionError(activeSession.source, "UNSUPPORTED_ENCRYPTION", "Missing AES-128 key reference", 422, "decrypt");
+            }
+            const cached = activeSession.audioState.keyCache.get(keyInfo.keyResourceId);
+            if (cached) return cached;
+            const keyOut = await this.fetchWithSafeRedirects(keyInfo.keyUpstreamUrl, activeSession, undefined, 5000);
+            if (!keyOut.res.ok) {
+                try { keyOut.res.body?.destroy?.(); } catch { }
+                throw new AudioExtractionError(activeSession.source, "UPSTREAM_ERROR", `Failed to fetch AES-128 key (HTTP ${keyOut.res.status})`, 502, "decrypt");
+            }
+            const buf: Buffer = typeof keyOut.res.buffer === "function"
+                ? await keyOut.res.buffer()
+                : Buffer.from(await keyOut.res.arrayBuffer());
+            if (buf.length !== 16) {
+                throw new AudioExtractionError(activeSession.source, "UNSUPPORTED_ENCRYPTION", `Invalid AES-128 key length (${buf.length} bytes)`, 422, "decrypt");
+            }
+            activeSession.audioState.keyCache.set(keyInfo.keyResourceId, buf);
+            return buf;
+        };
+
+        const ensureInitProcessed = async (): Promise<void> => {
+            if (activeSession.audioState.fmp4State.initProcessed) return;
+            if (!entry.initResourceId) return;
+            const initEntry = activeSession.resources.get(entry.initResourceId);
+            if (!initEntry) return;
+            await this.fetchProxiedResource(activeSession.sessionId, initEntry.id, undefined, resolveFn, options);
+        };
+
+        const extracted = await audioEngine.processResource({
+            source: activeSession.source,
+            sessionState: activeSession.audioState,
+            kind: entry.kind,
+            upstreamRes: res,
+            filenameHint: entry.filenameKey,
+            keyInfo: entry.keyInfo,
+            mediaSequence: entry.mediaSequence,
+            fetchKeyBuffer,
+            ensureInitProcessed,
+            isContinuousRawStream: !!entry.isContinuousRawStream,
+        });
+
         return {
             kind: "binary",
-            status: status || 200,
-            contentType: String(res.headers?.get?.("content-type") || fallbackCt),
-            contentRange: res.headers?.get?.("content-range") || undefined,
-            acceptRanges: res.headers?.get?.("accept-ranges") || undefined,
-            contentLength: res.headers?.get?.("content-length") || undefined,
-            bodyStream: res.body
+            status: extracted.status,
+            contentType: extracted.contentType,
+            bodyStream: extracted.bodyStream,
+            bodyBuffer: extracted.bodyBuffer,
+            cleanup: extracted.cleanup,
         };
     }
 
     private async refreshSession(
         current: LiveStreamSession | undefined,
+        source: AudioSourceName,
         playUrl: string,
         clientIp: string | null,
         resolveFn: LiveResolveFn
@@ -3173,7 +3235,7 @@ export class LiveManifestManager {
         const task = (async (): Promise<LiveStreamSession> => {
             const resolved = await resolveFn(playUrl, clientIp);
             if (!resolved || !resolved.url) {
-                throw new UpstreamHttpError(502, "Failed to resolve upstream stream URL");
+                throw new UpstreamHttpError(502, `${source === "nofreeze" ? "NoFreeze" : "Vavoo Clean"} failed to resolve upstream stream URL`);
             }
 
             const streamUrl = resolved.url;
@@ -3189,6 +3251,7 @@ export class LiveManifestManager {
             const sessionId = current?.sessionId || crypto.randomBytes(12).toString("hex");
             const updated: LiveStreamSession = {
                 sessionId,
+                source,
                 playUrl,
                 clientIp,
                 streamUrl,
@@ -3205,11 +3268,12 @@ export class LiveManifestManager {
                 lastManifest: null,
                 lastManifestProxyBase: current?.lastManifestProxyBase || "",
                 lastManifestTime: 0,
-                refreshPromise: null
+                refreshPromise: null,
+                audioState: current?.audioState || createInitialAudioSessionState(source),
             };
 
             const secLeft = Math.round((validUntil - Date.now()) / 1000);
-            console.log(`[LiveManifest] Session refreshed for ${redactLogUrl(playUrl).substring(0, 80)} (valid for ~${secLeft}s)`);
+            console.log(`[LiveManifest] Session refreshed (${source}) for ${redactLogUrl(playUrl).substring(0, 80)} (valid for ~${secLeft}s)`);
             return updated;
         })();
 
@@ -3217,7 +3281,7 @@ export class LiveManifestManager {
 
         try {
             const res = await task;
-            const key = this.getKey(playUrl, clientIp);
+            const key = this.getKey(source, playUrl, clientIp);
             this.sessionsByKey.set(key, res.sessionId);
             this.sessionsById.set(res.sessionId, res);
             return res;
@@ -3232,69 +3296,45 @@ export class LiveManifestManager {
         session: LiveStreamSession,
         proxyBase: string
     ): string {
-        const lines = raw.split(/\r?\n/);
-        let expectVariantUri = false;
-        const resolveAbs = (rawUri: string): string => {
-            if (/^https?:\/\//i.test(rawUri)) return rawUri;
-            try {
-                return new URL(rawUri, baseUrl).toString();
-            } catch {
-                return rawUri;
-            }
-        };
-
-        return lines.map((line) => {
-            const trimmed = line.trim();
-            if (!trimmed) return line;
-            if (trimmed.startsWith("#")) {
-                const upper = trimmed.toUpperCase();
-                if (upper.startsWith("#EXT-X-STREAM-INF")) {
-                    expectVariantUri = true;
-                    return line;
-                }
-                if (/\bURI="([^"]+)"/i.test(line)) {
-                    let attrKind: LiveResourceKind = "segment";
-                    if (upper.startsWith("#EXT-X-KEY:")) attrKind = "key";
-                    else if (upper.startsWith("#EXT-X-MAP:")) attrKind = "map";
-                    else if (upper.startsWith("#EXT-X-MEDIA:") || upper.startsWith("#EXT-X-I-FRAME-STREAM-INF:")) attrKind = "manifest";
-
-                    return line.replace(/(\bURI=")([^"]+)(")/gi, (_m, p1, uriVal, p3) => {
-                        const abs = resolveAbs(uriVal);
-                        if (!/^https?:\/\//i.test(abs)) return `${p1}${uriVal}${p3}`;
-                        const reg = this.registerResource(session, abs, attrKind);
-                        return `${p1}${this.formatProxyUrl(session, reg, proxyBase)}${p3}`;
-                    });
-                }
-                return line;
-            }
-
-            const abs = resolveAbs(trimmed);
-            if (!/^https?:\/\//i.test(abs)) {
-                expectVariantUri = false;
-                return line;
-            }
-            const isPlaylistTarget = expectVariantUri || /\.m3u8?(?:$|[?#])/i.test(abs);
-            expectVariantUri = false;
-            const reg = this.registerResource(session, abs, isPlaylistTarget ? "manifest" : "segment");
-            return this.formatProxyUrl(session, reg, proxyBase);
-        }).join("\n");
+        return audioEngine.processManifest(
+            raw,
+            baseUrl,
+            session.audioState,
+            proxyBase,
+            (upstreamUrl, kind, meta) => this.registerResource(session, upstreamUrl, kind, meta),
+            (entry, pBase) => this.formatProxyUrl(session, entry, pBase)
+        ).bodyText;
     }
 }
 
 const liveManifestManager = new LiveManifestManager();
 
+async function resolveNoFreezeUpstream(url: string, ip: string | null): Promise<LiveResolveResult | null> {
+    if (url && url.includes('vavoo.to')) {
+        return await resolveVavooCleanUrl(url, ip);
+    }
+    if (url && /^https?:\/\//i.test(url)) {
+        return {
+            url,
+            headers: { 'User-Agent': DEFAULT_VAVOO_UA, 'Referer': 'https://vavoo.to/' },
+            validUntil: Date.now() + 20 * 60 * 1000
+        };
+    }
+    return null;
+}
+
 // --- END FULL HLS PROXY NO-FREEZE MANAGER ---
 
-// Live M3U8 Manifest Proxy Endpoint (Full HLS proxy + auto token renewal)
-app.get(['/live/manifest.m3u8', '/:cfg/live/manifest.m3u8', '/cfg-:cfg/live/manifest.m3u8'], async (req: Request, res: Response) => {
+async function handleLiveAudioManifestRequest(req: Request, res: Response, source: AudioSourceName) {
     const playUrl = String(req.query.url || '');
     if (!playUrl) {
         return res.status(400).send('Missing url parameter');
     }
     const clientIp = getClientIpFromReq(req);
     const proxyBase = getActiveBaseUrl(req);
+    const resolveFn = source === 'nofreeze' ? resolveNoFreezeUpstream : resolveVavooCleanUrl;
     try {
-        const m3u8 = await liveManifestManager.getLiveManifest(playUrl, clientIp, resolveVavooCleanUrl, { proxyBase });
+        const m3u8 = await liveManifestManager.getLiveManifest(playUrl, clientIp, resolveFn, { proxyBase, source });
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.setHeader('Pragma', 'no-cache');
@@ -3302,13 +3342,37 @@ app.get(['/live/manifest.m3u8', '/:cfg/live/manifest.m3u8', '/cfg-:cfg/live/mani
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.send(m3u8);
     } catch (err: any) {
-        console.error('[LiveManifest] Error serving live manifest:', err?.message);
-        const status = err instanceof UpstreamHttpError ? err.status : 502;
-        res.status(status).send(err?.message || 'Error generating live stream manifest');
+        const label = source === 'nofreeze' ? 'NoFreeze' : 'Vavoo Clean';
+        logAudioEvent({
+            source,
+            stage: 'manifest',
+            status: 'failed',
+            reason: err?.message || 'Error generating live audio manifest',
+        });
+        console.error(`[LiveManifest] Error serving ${label} audio manifest:`, err?.message);
+        const status = (err instanceof UpstreamHttpError || err instanceof AudioExtractionError) ? err.status : 502;
+        const msg = err instanceof AudioExtractionError
+            ? err.message
+            : `${label} audio extraction failed: ${err?.message || 'Error generating live stream manifest'}`;
+        res.status(status).send(msg);
     }
+}
+
+// Unified Audio Manifest Endpoints for NoFreeze and Vavoo Clean
+app.get(['/live/audio/:source/manifest.m3u8', '/:cfg/live/audio/:source/manifest.m3u8', '/cfg-:cfg/live/audio/:source/manifest.m3u8'], async (req: Request, res: Response) => {
+    const rawSource = String(req.params.source || '').toLowerCase();
+    if (rawSource !== 'nofreeze' && rawSource !== 'clean') {
+        return res.status(400).send(`Unsupported audio source: ${rawSource}. Allowed: nofreeze, clean`);
+    }
+    return handleLiveAudioManifestRequest(req, res, rawSource);
 });
 
-// Live HLS Proxy Resource Endpoint (child playlists, #EXT-X-KEY encryption keys, #EXT-X-MAP init, and segments)
+// Live M3U8 Manifest Proxy Endpoint (NoFreeze Audio default — never bypasses audio extraction)
+app.get(['/live/manifest.m3u8', '/:cfg/live/manifest.m3u8', '/cfg-:cfg/live/manifest.m3u8'], async (req: Request, res: Response) => {
+    return handleLiveAudioManifestRequest(req, res, 'nofreeze');
+});
+
+// Live HLS Proxy Resource Endpoint (child playlists, #EXT-X-KEY encryption keys, #EXT-X-MAP init, and audio-extracted segments)
 app.get(['/live/proxy/:sid/:rid/:file', '/:cfg/live/proxy/:sid/:rid/:file', '/cfg-:cfg/live/proxy/:sid/:rid/:file'], async (req: Request, res: Response) => {
     const sid = String(req.params.sid || '');
     const rid = String(req.params.rid || '');
@@ -3317,32 +3381,46 @@ app.get(['/live/proxy/:sid/:rid/:file', '/:cfg/live/proxy/:sid/:rid/:file', '/cf
     }
     const proxyBase = getActiveBaseUrl(req);
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const sessionSource = liveManifestManager.getSessionSource(sid);
+    const resolveFn = sessionSource === 'clean' ? resolveVavooCleanUrl : resolveNoFreezeUpstream;
+    let activeCleanup: (() => void) | undefined;
     try {
-        const result = await liveManifestManager.fetchProxiedResource(sid, rid, rangeHeader, resolveVavooCleanUrl, { proxyBase });
+        const result = await liveManifestManager.fetchProxiedResource(sid, rid, rangeHeader, resolveFn, { proxyBase });
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         if (result.kind === "manifest") {
             res.setHeader('Content-Type', result.contentType);
             return res.status(result.status).send(result.bodyText);
         }
-        res.status(result.status);
-        res.setHeader('Content-Type', result.contentType);
-        if (result.contentRange) res.setHeader('Content-Range', result.contentRange);
-        if (result.acceptRanges) res.setHeader('Accept-Ranges', result.acceptRanges);
-        if (result.contentLength) res.setHeader('Content-Length', result.contentLength);
-        if (result.bodyStream && typeof result.bodyStream.pipe === "function") {
-            result.bodyStream.on("error", () => {
+        const binaryResult = result;
+        activeCleanup = binaryResult.cleanup;
+        res.status(binaryResult.status);
+        res.setHeader('Content-Type', binaryResult.contentType);
+        if (binaryResult.contentRange) res.setHeader('Content-Range', binaryResult.contentRange);
+        if (binaryResult.acceptRanges) res.setHeader('Accept-Ranges', binaryResult.acceptRanges);
+        if (binaryResult.contentLength) res.setHeader('Content-Length', binaryResult.contentLength);
+        if (binaryResult.bodyStream && typeof binaryResult.bodyStream.pipe === "function") {
+            const streamRef = binaryResult.bodyStream;
+            res.on('close', () => {
+                try { streamRef.destroy?.(); } catch { }
+                try { activeCleanup?.(); } catch { }
+            });
+            streamRef.on("error", () => {
+                try { activeCleanup?.(); } catch { }
                 if (!res.headersSent) res.status(502);
                 res.end();
             });
-            return result.bodyStream.pipe(res);
+            return streamRef.pipe(res);
         }
-        if (result.bodyBuffer) {
-            return res.send(result.bodyBuffer);
+        if (binaryResult.bodyBuffer) {
+            try { activeCleanup?.(); } catch { }
+            return res.send(binaryResult.bodyBuffer);
         }
+        try { activeCleanup?.(); } catch { }
         return res.end();
     } catch (err: any) {
-        const status = err instanceof UpstreamHttpError ? err.status : 502;
+        try { activeCleanup?.(); } catch { }
+        const status = (err instanceof UpstreamHttpError || err instanceof AudioExtractionError) ? err.status : 502;
         res.status(status).send(err?.message || 'Proxy resource error');
     }
 });
@@ -3599,26 +3677,25 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
 });
 
 
+function readLandingHtml(): string | null {
+    for (const p of [path.join(__dirname, 'landing.html'), path.resolve(__dirname, '../public/landing.html')]) {
+        try {
+            if (fs.existsSync(p)) return fs.readFileSync(p, 'utf8');
+        } catch { }
+    }
+    return null;
+}
+
 app.get('/', (_req: Request, res: Response) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
-    try {
-        const filePath = path.join(__dirname, 'landing.html');
-        const html = fs.readFileSync(filePath, 'utf8');
-        res.send(html);
-    } catch {
-        res.send('<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
-    }
+    const html = readLandingHtml();
+    res.send(html || '<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
 });
 // Stremio configuration gear should open a configure page; serve the same landing UI
-app.get('/configure', (req: Request, res: Response) => {
+app.get('/configure', (_req: Request, res: Response) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
-    try {
-        const filePath = path.join(__dirname, 'landing.html');
-        const html = fs.readFileSync(filePath, 'utf8');
-        res.send(html);
-    } catch {
-        res.send('<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
-    }
+    const html = readLandingHtml();
+    res.send(html || '<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
 });
 // Compatibility: support '/configure/:cfg' and '/:cfg/configure' styles by redirecting to query-based configure
 app.get('/configure/:cfg', (req: Request, res: Response) => {
@@ -3642,13 +3719,8 @@ app.get('/:cfg/configure', (req: Request, res: Response) => {
 });
 app.get('/cfg-:cfg/configure', (_req: Request, res: Response) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
-    try {
-        const filePath = path.join(__dirname, 'landing.html');
-        const html = fs.readFileSync(filePath, 'utf8');
-        res.send(html);
-    } catch {
-        res.send('<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
-    }
+    const html = readLandingHtml();
+    res.send(html || '<h1>VAVOO Clean</h1><p>Manifest: /manifest.json</p>');
 });
 // Serve official SONIX ADDONS artwork directly from dist or public
 for (const assetName of ['sonix-logo.png', 'sonix-premium-poster.png', 'sonix-premium-bg.png']) {
@@ -3796,7 +3868,7 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
     }
 });
 
-const port = Number(process.env.PORT || 7019);
+const port = Number(process.env.PORT || 3000);
 // Initialize cache from disk, then schedule a daily refresh at 02:00 Europe/Rome
 currentCache = readCacheFromDisk();
 if (currentCache.updatedAt) {

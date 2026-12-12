@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const crypto = require('node:crypto');
 
 // Disable boot refresh & cron during unit tests before requiring addon
 process.env.VAVOO_BOOT_REFRESH = '0';
@@ -17,6 +18,8 @@ const {
   app,
   closeAddonHttpAgents,
 } = require('../dist/addon.js');
+const { parsePatSection, parsePmtSection } = require('../dist/audio/mpegTsExtractor.js');
+const { buildMuxedTsSegment, buildMinimalFmp4Init, TS_PACKET_SIZE } = require('./fixtures-helper.js');
 
 function startServer(handler) {
   return new Promise((resolve) => {
@@ -30,6 +33,26 @@ function startServer(handler) {
 function stopServer(srv) {
   srv.closeAllConnections?.();
   return new Promise((resolve) => srv.close(resolve));
+}
+
+function encryptAes128Cbc(plain, keyBuf, ivBuf) {
+  const cipher = crypto.createCipheriv('aes-128-cbc', keyBuf, ivBuf);
+  return Buffer.concat([cipher.update(plain), cipher.final()]);
+}
+
+function decryptAes128Cbc(enc, keyBuf, ivBuf) {
+  const decipher = crypto.createDecipheriv('aes-128-cbc', keyBuf, ivBuf);
+  return Buffer.concat([decipher.update(enc), decipher.final()]);
+}
+
+function collectPidsFromTs(buf) {
+  const pids = new Set();
+  for (let i = 0; i + TS_PACKET_SIZE <= buf.length; i += TS_PACKET_SIZE) {
+    assert.equal(buf[i], 0x47, `Expected TS sync byte at ${i}`);
+    const pid = ((buf[i + 1] & 0x1f) << 8) | buf[i + 2];
+    pids.add(pid);
+  }
+  return pids;
 }
 
 test('sanitizeRequestHeaders removes invalid/empty entries and canonicalizes header names', () => {
@@ -77,8 +100,14 @@ test('buildCleanBehaviorHints emits Stremio proxyHeaders.request when non-empty 
   });
 });
 
-test('LiveManifestManager proxies Master->Variant, #EXT-X-MAP, #EXT-X-KEY, and relative segments with auth headers, cookies, and post-302 baseUrl', async () => {
+test('LiveManifestManager proxies Master->Variant, #EXT-X-MAP, #EXT-X-KEY, and audio-extracted segments with auth headers, cookies, and post-302 baseUrl', async () => {
   const seenUpstream = [];
+  const aesKey = Buffer.from('0123456789abcdef', 'utf8');
+  const aesIv = Buffer.from('00000000000000000000000000000001', 'hex');
+  const rawInit = buildMinimalFmp4Init({ includeVideo: true, includeAudio: true, videoTrackId: 1, audioTrackId: 2 });
+  const rawTs = buildMuxedTsSegment({ pmtPid: 4096, pcrPid: 256, videoPid: 256, audioPid: 257 });
+  const encryptedTs = encryptAes128Cbc(rawTs, aesKey, aesIv);
+
   const { server: upstream, port } = await startServer((req, res) => {
     seenUpstream.push({
       url: req.url,
@@ -99,7 +128,7 @@ test('LiveManifestManager proxies Master->Variant, #EXT-X-MAP, #EXT-X-KEY, and r
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
       res.end([
         '#EXTM3U',
-        '#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"',
         'sub/audio.m3u8',
       ].join('\n'));
       return;
@@ -121,18 +150,29 @@ test('LiveManifestManager proxies Master->Variant, #EXT-X-MAP, #EXT-X-KEY, and r
       if (req.headers['authorization'] === 'Bearer tok_master' && String(req.headers['cookie'] || '').includes('edge_cookie=from_redirect')) {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/octet-stream');
-        res.end(Buffer.from('0123456789abcdef'));
+        res.end(aesKey);
       } else {
         res.statusCode = 401;
         res.end('Unauthorized key');
       }
       return;
     }
-    if (req.url === '/cdn/v2/sub/init.mp4' || req.url === '/cdn/v2/sub/seg_001.ts?token=abc') {
+    if (req.url === '/cdn/v2/sub/init.mp4') {
+      if (req.headers['authorization'] === 'Bearer tok_master' && String(req.headers['cookie'] || '').includes('edge_cookie=from_redirect')) {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'video/mp4');
+        res.end(rawInit);
+      } else {
+        res.statusCode = 401;
+        res.end('Unauthorized init');
+      }
+      return;
+    }
+    if (req.url === '/cdn/v2/sub/seg_001.ts?token=abc') {
       if (req.headers['authorization'] === 'Bearer tok_master' && String(req.headers['cookie'] || '').includes('edge_cookie=from_redirect')) {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'video/mp2t');
-        res.end(Buffer.from([0x47, 0x40, 0x00, 0x10]));
+        res.end(encryptedTs);
       } else {
         res.statusCode = 401;
         res.end('Unauthorized seg');
@@ -163,6 +203,9 @@ test('LiveManifestManager proxies Master->Variant, #EXT-X-MAP, #EXT-X-KEY, and r
       { proxyBase: 'http://127.0.0.1:9999' },
     );
 
+    assert.ok(!masterM3u8.includes('avc1.'), 'Master playlist should strip video codec tokens');
+    assert.ok(!masterM3u8.includes('RESOLUTION='), 'Master playlist should strip RESOLUTION attribute');
+
     const variantLine = masterM3u8.split(/\r?\n/).find((l) => l.includes('/live/proxy/') && l.endsWith('/playlist.m3u8'));
     assert.ok(variantLine, `Expected proxied variant URL in:\n${masterM3u8}`);
     const [, sid, varRid] = variantLine.match(/\/live\/proxy\/([^/]+)\/([^/]+)\/playlist\.m3u8/);
@@ -185,13 +228,22 @@ test('LiveManifestManager proxies Master->Variant, #EXT-X-MAP, #EXT-X-KEY, and r
     const keyBuf = Buffer.from(await new Response(keyRes.bodyStream).arrayBuffer());
     assert.equal(keyBuf.toString('utf8'), '0123456789abcdef');
 
+    const mapRes = await manager.fetchProxiedResource(sid, mapMatch[1], undefined, resolveFn);
+    assert.equal(mapRes.kind, 'binary');
+    assert.equal(mapRes.status, 200);
+    assert.equal(mapRes.contentType, 'audio/mp4');
+    assert.ok(mapRes.bodyBuffer && mapRes.bodyBuffer.length > 0);
+    assert.ok(!mapRes.bodyBuffer.includes(Buffer.from('vide', 'ascii')), 'Extracted init.mp4 must exclude video track');
+
     const segRes = await manager.fetchProxiedResource(sid, segRid, undefined, resolveFn);
     assert.equal(segRes.kind, 'binary');
     assert.equal(segRes.status, 200);
-    const segBuf = Buffer.from(await new Response(segRes.bodyStream).arrayBuffer());
-    assert.deepEqual([...segBuf], [0x47, 0x40, 0x00, 0x10]);
+    const segEncBuf = Buffer.from(await new Response(segRes.bodyStream).arrayBuffer());
+    const segPlain = decryptAes128Cbc(segEncBuf, aesKey, aesIv);
+    const pids = collectPidsFromTs(segPlain);
+    assert.ok(pids.has(0) && pids.has(4096) && pids.has(257), 'Extracted TS must contain PAT, PMT, and AAC audio PID');
+    assert.ok(!pids.has(256), 'Extracted TS must NOT contain video PID 256');
 
-    // Check upstream saw merged Set-Cookie + original headers on post-302 key and segment
     const keyReq = seenUpstream.find((r) => r.url === '/cdn/v2/keys/k.bin');
     assert.ok(keyReq);
     assert.ok(keyReq.cookie.includes('init_cook=1'));
@@ -204,6 +256,7 @@ test('LiveManifestManager proxies Master->Variant, #EXT-X-MAP, #EXT-X-KEY, and r
 
 test('LiveManifestManager renews session after 401 on manifest and mid-stream segment, and bounds retries', async () => {
   let manifestToken = 'v1';
+  const validTs = buildMuxedTsSegment({ pmtPid: 4096, pcrPid: 256, videoPid: 256, audioPid: 257 });
   const { server: upstream, port } = await startServer((req, res) => {
     if (req.url === '/tok_v1/index.m3u8') {
       res.statusCode = 200;
@@ -212,7 +265,6 @@ test('LiveManifestManager renews session after 401 on manifest and mid-stream se
       return;
     }
     if (req.url === '/tok_v1/seg_live.ts') {
-      // Simulate token expiry on segment stage!
       res.statusCode = 401;
       res.end('Token expired');
       return;
@@ -226,7 +278,8 @@ test('LiveManifestManager renews session after 401 on manifest and mid-stream se
     if (req.url === '/tok_v2/seg_live.ts?t=fresh') {
       if (req.headers['authorization'] === 'Bearer fresh_v2') {
         res.statusCode = 200;
-        res.end(Buffer.from([0x47, 0x41, 0x00, 0x10]));
+        res.setHeader('Content-Type', 'video/mp2t');
+        res.end(validTs);
       } else {
         res.statusCode = 401;
         res.end();
@@ -266,13 +319,14 @@ test('LiveManifestManager renews session after 401 on manifest and mid-stream se
     const segLine = m1.split(/\r?\n/).find((l) => l.includes('/live/proxy/'));
     const [, sid, rid] = segLine.match(/\/live\/proxy\/([^/]+)\/([^/]+)\/seg\.ts/);
 
-    // Segment hits 401 on tok_v1, manager renews session -> tok_v2 -> returns 200 segment bytes!
     const segRes = await manager.fetchProxiedResource(sid, rid, undefined, resolveFn);
     assert.equal(segRes.status, 200);
     assert.equal(resolveCount, 2);
     assert.equal(manifestToken, 'v2');
+    const outBuf = Buffer.from(await new Response(segRes.bodyStream).arrayBuffer());
+    const outPids = collectPidsFromTs(outBuf);
+    assert.ok(outPids.has(257) && !outPids.has(256));
 
-    // Bounded retries: permanently 401 manifest throws UpstreamHttpError(401) after 2 resolves (initial + 1 retry)
     let deadResolves = 0;
     await assert.rejects(
       () => manager.getLiveManifest('https://vavoo.to/play/dead', '198.51.100.5', async () => {
@@ -340,7 +394,6 @@ test('LiveManifestManager isolates cookies and Authorization strictly per client
     assert.equal(clientBUpstreamCookies[0], 'userB=safe');
     assert.ok(!clientBUpstreamCookies[0].includes('secret_userA'));
 
-    // Cross-port / cross-origin redirect strips Cookie and Authorization while preserving User-Agent/Referer
     await manager.getLiveManifest('https://vavoo.to/play/cross_origin', '203.0.113.3', async () => ({
       url: `http://127.0.0.1:${originPort}/redirect-ext.m3u8`,
       headers: {
@@ -362,9 +415,13 @@ test('LiveManifestManager isolates cookies and Authorization strictly per client
   }
 });
 
-test('Express /live/manifest.m3u8 + /live/proxy/:sid/:rid/:file serve full proxied HLS end-to-end and return real 401 status (never 500 or 302)', async () => {
+test('Express stream handler exposes ONLY NoFreeze Audio & Vavoo Clean Audio (V2/Play3 permanently removed) and proxies audio-only TS with 401 handling', async () => {
   const Module = require('node:module');
   const originalLoad = Module._load;
+  const aesKey = Buffer.from('1234567890abcdef', 'utf8');
+  const aesIv = Buffer.alloc(16, 0); // media-sequence 0
+  const muxedTs = buildMuxedTsSegment({ pmtPid: 4096, pcrPid: 256, videoPid: 256, audioPid: 257 });
+  const encryptedTs = encryptAes128Cbc(muxedTs, aesKey, aesIv);
 
   const { server: upstream, port: upPort } = await startServer((req, res) => {
     if (req.url === '/hls/live.m3u8') {
@@ -380,12 +437,13 @@ test('Express /live/manifest.m3u8 + /live/proxy/:sid/:rid/:file serve full proxi
     }
     if (req.url === '/hls/key.bin') {
       res.statusCode = 200;
-      res.end(Buffer.from('1234567890abcdef'));
+      res.end(aesKey);
       return;
     }
     if (req.url === '/hls/seg0.ts') {
       res.statusCode = 200;
-      res.end(Buffer.from([0x47, 0x40, 0x00, 0x10]));
+      res.setHeader('Content-Type', 'video/mp2t');
+      res.end(encryptedTs);
       return;
     }
     if (req.url === '/hls/rejected.m3u8') {
@@ -447,19 +505,24 @@ test('Express /live/manifest.m3u8 + /live/proxy/:sid/:rid/:file serve full proxi
 
   const { server: addonSrv, port: addonPort } = await startServer(isolatedApp);
   try {
-    // 1. Stream list includes NoFreeze + direct Clean/V2/Play3
+    // 1. Stream list includes ONLY NoFreeze Audio & Vavoo Clean Audio (V2 and Play3 strictly absent)
     const catRes = await fetch(`http://127.0.0.1:${addonPort}/cfg-ar/catalog/tv/vavoo_tv_ar.json`);
     assert.equal(catRes.status, 200);
     const streamId = encodeURIComponent('vavoo_BEIN SPORTS 1 HD|group:ar');
     const res = await fetch(`http://127.0.0.1:${addonPort}/cfg-ar/stream/tv/${streamId}.json`);
     assert.equal(res.status, 200);
     const body = await res.json();
-    assert.ok(Array.isArray(body.streams) && body.streams.length >= 4);
+    assert.equal(body.streams.length, 2);
+
+    const serialized = JSON.stringify(body.streams);
+    assert.ok(!serialized.includes('V2') && !serialized.includes('Play3') && !serialized.includes('play3'), 'V2 and Play3 must not appear anywhere');
+    assert.ok(!serialized.includes(`127.0.0.1:${upPort}/hls/live.m3u8`), 'Raw upstream video URL must never be returned to Stremio');
 
     const byTitle = (needle) => body.streams.find((s) => String(s.title || '').includes(needle));
-    for (const label of ['(No-Freeze)', '(Clean)', '(V2)', '(Play3)']) {
+    for (const label of ['NoFreeze Audio', 'Vavoo Clean Audio']) {
       const s = byTitle(label);
       assert.ok(s, `${label} must exist`);
+      assert.ok(s.url.includes('/live/audio/'), `${label} must route through unified audio engine endpoint`);
       assert.equal(s.behaviorHints?.isLive, true);
       assert.equal(s.behaviorHints?.notWebReady, true);
       const reqHdrs = s.behaviorHints?.proxyHeaders?.request;
@@ -467,26 +530,46 @@ test('Express /live/manifest.m3u8 + /live/proxy/:sid/:rid/:file serve full proxi
       assert.equal(reqHdrs?.['Referer'], 'https://vavoo.to/');
     }
 
-    // 2. Fetch NoFreeze manifest -> fetch proxied KEY and SEGMENT via HTTP Express endpoints
-    const noFreezeUrl = byTitle('(No-Freeze)').url;
-    const mfRes = await fetch(noFreezeUrl);
-    assert.equal(mfRes.status, 200);
-    const mfText = await mfRes.text();
-    const keyProxyUrl = mfText.match(/#EXT-X-KEY:METHOD=AES-128,URI="([^"]+)"/)?.[1];
-    const segProxyUrl = mfText.split(/\r?\n/).find((l) => l.includes('/live/proxy/') && l.endsWith('/seg.ts'));
-    assert.ok(keyProxyUrl && keyProxyUrl.includes(`127.0.0.1:${addonPort}/live/proxy/`));
-    assert.ok(segProxyUrl && segProxyUrl.includes(`127.0.0.1:${addonPort}/live/proxy/`));
+    // 2. Verify BOTH NoFreeze Audio and Vavoo Clean Audio extract audio and strip video PID 256
+    for (const label of ['NoFreeze Audio', 'Vavoo Clean Audio']) {
+      const audioManifestUrl = byTitle(label).url;
+      const mfRes = await fetch(audioManifestUrl);
+      assert.equal(mfRes.status, 200);
+      const mfText = await mfRes.text();
+      const keyProxyUrl = mfText.match(/#EXT-X-KEY:METHOD=AES-128,URI="([^"]+)"/)?.[1];
+      const segProxyUrl = mfText.split(/\r?\n/).find((l) => l.includes('/live/proxy/') && l.endsWith('/seg.ts'));
+      assert.ok(keyProxyUrl && keyProxyUrl.includes(`127.0.0.1:${addonPort}/live/proxy/`));
+      assert.ok(segProxyUrl && segProxyUrl.includes(`127.0.0.1:${addonPort}/live/proxy/`));
 
-    const keyHttp = await fetch(keyProxyUrl);
-    assert.equal(keyHttp.status, 200);
-    assert.equal(await keyHttp.text(), '1234567890abcdef');
+      const keyHttp = await fetch(keyProxyUrl);
+      assert.equal(keyHttp.status, 200);
+      assert.equal(await keyHttp.text(), '1234567890abcdef');
 
-    const segHttp = await fetch(segProxyUrl);
-    assert.equal(segHttp.status, 200);
-    assert.deepEqual([...Buffer.from(await segHttp.arrayBuffer())], [0x47, 0x40, 0x00, 0x10]);
+      const segHttp = await fetch(segProxyUrl);
+      assert.equal(segHttp.status, 200);
+      const segEnc = Buffer.from(await segHttp.arrayBuffer());
+      const segPlain = decryptAes128Cbc(segEnc, aesKey, aesIv);
+      const pids = collectPidsFromTs(segPlain);
+      assert.ok(!pids.has(256), `${label}: video PID 256 must be stripped`);
+      assert.ok(pids.has(257), `${label}: audio PID 257 must remain`);
+
+      // Verify PMT PCR_PID was moved to 257
+      const packets = [];
+      for (let i = 0; i < segPlain.length; i += TS_PACKET_SIZE) {
+        packets.push(segPlain.subarray(i, i + TS_PACKET_SIZE));
+      }
+      const patPkt = packets.find((p) => (((p[1] & 0x1f) << 8) | p[2]) === 0);
+      const pmtPkt = packets.find((p) => (((p[1] & 0x1f) << 8) | p[2]) === 4096);
+      assert.ok(patPkt && pmtPkt);
+      const patMap = parsePatSection(patPkt.subarray(5));
+      assert.equal(patMap.get(1), 4096);
+      const pmt = parsePmtSection(pmtPkt.subarray(5));
+      assert.equal(pmt.pcrPid, 257);
+      assert.deepEqual(pmt.streams.map((s) => s.pid), [257]);
+    }
 
     // 3. Upstream HTTP 401 returns HTTP 401 directly (NOT 500 or 302 redirect)
-    const rejRes = await fetch(`http://127.0.0.1:${addonPort}/live/manifest.m3u8?url=${encodeURIComponent('https://vavoo.to/vavoo-iptv/play/reject401')}`, { redirect: 'manual' });
+    const rejRes = await fetch(`http://127.0.0.1:${addonPort}/live/audio/nofreeze/manifest.m3u8?url=${encodeURIComponent('https://vavoo.to/vavoo-iptv/play/reject401')}`, { redirect: 'manual' });
     assert.equal(rejRes.status, 401);
   } finally {
     await stopServer(addonSrv);

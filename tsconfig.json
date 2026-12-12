@@ -11,5 +11,8 @@
   "resolveJsonModule": true,
   "forceConsistentCasingInFileNames": true
   },
+  "ts-node": {
+    "files": true
+  },
   "include": ["src/**/*", "src/types/**/*.d.ts"]
 }
