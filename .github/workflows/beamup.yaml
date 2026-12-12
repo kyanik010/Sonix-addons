@@ -1,7 +1,7 @@
 name: Deploy SONIX ADDONS to BeamUp
 on:
   push:
-    branches: [ sonix-rebrand ]
+    branches: [ sonix-rebrand, Sonix-only-audio ]
   workflow_dispatch:
 
 jobs:
@@ -11,7 +11,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: sonix-rebrand
+          ref: ${{ github.ref }}
           fetch-depth: 0
 
       - name: Deploy to BeamUp
