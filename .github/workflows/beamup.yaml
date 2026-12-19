@@ -6,7 +6,7 @@ on:
 
 jobs:
   deploy:
-    # Safety lock: this branch still points at the shared sonix-addons-docker
+    # Safety lock: this branch still points at the shared audio project
     # BeamUp project. Do not deploy video over the live audio addon.
     # Re-enable only after a distinct video BeamUp project is provisioned
     # and its projectName/host/secrets are explicitly verified.
@@ -25,4 +25,4 @@ jobs:
           ssh_private_key: ${{ secrets.SSH_PRIVATE_KEY }}
           username_github: "kyanik010"
           beamup_host: "a.baby-beamup.club"
-          project_name: "sonix-addons-docker"
+          project_name: "sonix-video-docker"
