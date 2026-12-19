@@ -448,9 +448,37 @@ test('Express /live/manifest.m3u8 + /live/proxy/:sid/:rid/:file serve full proxi
   const { server: addonSrv, port: addonPort } = await startServer(isolatedApp);
   try {
     // 1. Stream list includes NoFreeze + direct Clean/V2/Play3
-    const catRes = await fetch(`http://127.0.0.1:${addonPort}/cfg-ar/catalog/tv/vavoo_tv_ar.json`);
+    // 0. Verify independent manifest identity & strict audio namespace rejection
+    const mfCheck = await fetch(`http://127.0.0.1:${addonPort}/manifest.json`);
+    assert.equal(mfCheck.status, 200);
+    const mfJson = await mfCheck.json();
+    assert.equal(mfJson.id, 'org.stremio.sonix.video');
+    assert.equal(mfJson.name, 'SONIX VIDEO');
+    assert.deepEqual(mfJson.idPrefixes, ['snxvid_']);
+    assert.ok(mfJson.catalogs.every((c) => !String(c.id).startsWith('vavoo_')));
+    assert.equal(mfJson.catalogs.some((c) => c.id === 'snxvid_tv_ar'), true);
+    assert.equal(mfJson.catalogs.some((c) => c.id === 'snxvid_search_ar'), true);
+
+    const legacyCatRes = await fetch(`http://127.0.0.1:${addonPort}/cfg-ar/catalog/tv/vavoo_tv_ar.json`);
+    assert.equal(legacyCatRes.status, 200);
+    const legacyCatBody = await legacyCatRes.json();
+    assert.deepEqual(legacyCatBody.metas, []);
+
+    const legacyStreamId = encodeURIComponent('vavoo_BEIN SPORTS 1 HD|group:ar');
+    const legacyStreamRes = await fetch(`http://127.0.0.1:${addonPort}/cfg-ar/stream/tv/${legacyStreamId}.json`);
+    assert.equal(legacyStreamRes.status, 200);
+    const legacyStreamBody = await legacyStreamRes.json();
+    assert.deepEqual(legacyStreamBody.streams, []);
+
+    const legacyMetaRes = await fetch(`http://127.0.0.1:${addonPort}/cfg-ar/meta/tv/${legacyStreamId}.json`);
+    assert.equal(legacyMetaRes.status, 200);
+    const legacyMetaBody = await legacyMetaRes.json();
+    assert.equal(legacyMetaBody.meta, null);
+
+    // 1. Stream list includes NoFreeze + direct Clean/V2/Play3 on isolated snxvid_ namespace
+    const catRes = await fetch(`http://127.0.0.1:${addonPort}/cfg-ar/catalog/tv/snxvid_tv_ar.json`);
     assert.equal(catRes.status, 200);
-    const streamId = encodeURIComponent('vavoo_BEIN SPORTS 1 HD|group:ar');
+    const streamId = encodeURIComponent('snxvid_BEIN SPORTS 1 HD|group:ar');
     const res = await fetch(`http://127.0.0.1:${addonPort}/cfg-ar/stream/tv/${streamId}.json`);
     assert.equal(res.status, 200);
     const body = await res.json();
