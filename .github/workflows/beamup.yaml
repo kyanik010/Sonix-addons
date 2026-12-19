@@ -5,6 +5,26 @@ on:
   workflow_dispatch:
 
 jobs:
+  verify:
+    name: Verify video addon build and tests (no deployment)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: sonix-rebrand
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: TypeScript build
+        run: npm run build
+      - name: Node/Express tests
+        run: npm test
+
   deploy:
     # Safety lock: this branch still points at the shared audio project
     # BeamUp project. Do not deploy video over the live audio addon.
