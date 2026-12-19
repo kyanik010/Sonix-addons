@@ -1,4 +1,4 @@
-name: Deploy SONIX ADDONS to BeamUp
+name: Deploy SONIX VIDEO to BeamUp
 on:
   push:
     branches: [ sonix-rebrand ]
@@ -6,6 +6,11 @@ on:
 
 jobs:
   deploy:
+    # Safety lock: this branch still points at the shared sonix-addons-docker
+    # BeamUp project. Do not deploy video over the live audio addon.
+    # Re-enable only after a distinct video BeamUp project is provisioned
+    # and its projectName/host/secrets are explicitly verified.
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
