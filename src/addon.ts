@@ -1628,7 +1628,7 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
     }
 }
 
-const DEFAULT_PUBLIC_BASE_URL = (process.env.PUBLIC_URL || process.env.BASE_URL || '').trim().replace(/\\/+$/, '');
+const DEFAULT_PUBLIC_BASE_URL = (process.env.PUBLIC_URL || process.env.BASE_URL || '').trim().replace(/\/+$/, '');
 const SONIX_PROMO_CATALOG_ID = 'sonix_video_premium_promo';
 const SONIX_PROMO_META_ID = 'snxvid_sonix_premium';
 const SONIX_STORE_URL = 'https://store1-gules.vercel.app/';
