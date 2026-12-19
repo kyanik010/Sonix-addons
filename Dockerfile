@@ -20,7 +20,7 @@ COPY package*.json ./
 RUN npm install --omit=dev --ignore-scripts --no-audit --no-fund
 COPY --from=build /app/dist ./dist
 RUN mkdir -p dist/cache/catalog dist/cache/hints
-RUN touch dist/vavoo_catalog_cache.json
+RUN touch dist/sonix_video_catalog_cache.json
 RUN printf "require('/app/dist/addon.js');\n" > /start \
  && chmod 644 /start
 
