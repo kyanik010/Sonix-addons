@@ -437,7 +437,7 @@ function categoriesOptionsForCountry(countryId: string): string[] {
 const HOME_CATALOG_TOKEN = 'hc1';
 
 function buildTvCatalogId(countryId: string, showHomeCatalog = false): string {
-    return showHomeCatalog ? `vavoo_tv_home_${countryId}` : `vavoo_tv_${countryId}`;
+    return showHomeCatalog ? `snxvid_tv_home_${countryId}` : `snxvid_tv_${countryId}`;
 }
 
 function isTruthyToggle(value: unknown): boolean {
@@ -820,7 +820,7 @@ function shouldIncludeStreamHeaders(req: any): boolean {
 
 // Simple on-disk cache for daily catalogs (persist across restarts while container is alive)
 type CatalogCache = { updatedAt: number; countries: Record<string, any[]> };
-const CACHE_FILE = path.join(__dirname, 'vavoo_catalog_cache.json');
+const CACHE_FILE = path.join(__dirname, 'sonix_video_catalog_cache.json');
 let currentCache: CatalogCache = { updatedAt: 0, countries: {} };
 
 function readCacheFromDisk(): CatalogCache {
@@ -1100,8 +1100,8 @@ async function getOrFetchCountryCatalog(cid: string): Promise<any[]> {
             if (slim.length > 0 && !isTruncated) {
                 currentCache.countries[cid] = slim;
                 writeCountryCatalogToDisk(cid, { updatedAt: Date.now(), items: slim });
-                if ((globalThis as any).__vavooMetasCache) {
-                    delete (globalThis as any).__vavooMetasCache[cid];
+                if ((globalThis as any).__sonixVideoMetasCache) {
+                    delete (globalThis as any).__sonixVideoMetasCache[cid];
                 }
             } else if (isTruncated) {
                 console.warn(`[CATALOG] Preserving existing Italy cache (${existingCount} items) instead of truncated fetch (${slim.length} items)`);
@@ -1628,14 +1628,14 @@ async function resolveVavooCleanUrl(vavooPlayUrl: string, clientIp: string | nul
     }
 }
 
-const DEFAULT_PUBLIC_BASE_URL = 'https://28f6c7afa502-sonix-addons-docker.baby-beamup.club';
-const SONIX_PROMO_CATALOG_ID = 'sonix_premium_promo';
-const SONIX_PROMO_META_ID = 'vavoo_sonix_premium';
+const DEFAULT_PUBLIC_BASE_URL = (process.env.PUBLIC_URL || process.env.BASE_URL || '').trim().replace(/\\/+$/, '');
+const SONIX_PROMO_CATALOG_ID = 'sonix_video_premium_promo';
+const SONIX_PROMO_META_ID = 'snxvid_sonix_premium';
 const SONIX_STORE_URL = 'https://store1-gules.vercel.app/';
 const SONIX_PROMO_CATALOG = {
     id: SONIX_PROMO_CATALOG_ID,
     type: 'tv' as const,
-    name: 'SONIX ADDONS • PREMIUM',
+    name: 'SONIX VIDEO • PREMIUM',
     extra: [] as any[]
 };
 
@@ -1656,7 +1656,7 @@ function buildSonixPromoPreview(baseUrl: string) {
     return {
         id: SONIX_PROMO_META_ID,
         type: 'tv' as const,
-        name: 'SONIX ADDONS — الاشتراك في SONIX PREMIUM',
+        name: 'SONIX VIDEO — الاشتراك في SONIX PREMIUM',
         poster: `${base}/sonix-premium-poster.png`,
         posterShape: 'poster' as any,
         logo: `${base}/sonix-logo.png`,
@@ -1691,15 +1691,15 @@ function buildSonixPromoMeta(baseUrl: string) {
 }
 
 const manifest: Manifest = {
-    id: 'org.stremio.vavoo.clean',
+    id: 'org.stremio.sonix.video',
     version: '5.1.0',
-    name: 'SONIX ADDONS',
-    description: "SONIX ADDONS — Stremio addon that lists VAVOO TV channels and resolves clean HLS streams using the viewer's IP.",
-    background: `${DEFAULT_PUBLIC_BASE_URL}/sonix-premium-bg.png`,
-    logo: `${DEFAULT_PUBLIC_BASE_URL}/sonix-logo.png`,
+    name: 'SONIX VIDEO',
+    description: "SONIX VIDEO — Independent Stremio live TV video addon (isolated from the external audio addon).",
+    background: DEFAULT_PUBLIC_BASE_URL ? `${DEFAULT_PUBLIC_BASE_URL}/sonix-premium-bg.png` : undefined,
+    logo: DEFAULT_PUBLIC_BASE_URL ? `${DEFAULT_PUBLIC_BASE_URL}/sonix-logo.png` : undefined,
     types: ['tv'],
-    // Explicitly include both 'vavoo' and 'vavoo_' so clients that match prefixes strictly will route streams here
-    idPrefixes: ['vavoo', 'vavoo_'],
+    // Strictly isolate video addon namespace from external audio addon (org.stremio.vavoo.clean / vavoo_)
+    idPrefixes: ['snxvid_'],
     catalogs: [
         SONIX_PROMO_CATALOG,
         // TV catalogs for Discovery (with genres)
@@ -1714,7 +1714,7 @@ const manifest: Manifest = {
         })),
         // TV Search catalogs (search only, not shown in Discovery)
         ...SUPPORTED_COUNTRIES.map(c => ({
-            id: `vavoo_search_${c.id}`,
+            id: `snxvid_search_${c.id}`,
             type: 'tv' as const,
             name: `🔎 ${c.name}`,
             extra: [{ name: 'search', isRequired: true }]
@@ -1722,10 +1722,6 @@ const manifest: Manifest = {
     ],
     resources: ['catalog', 'meta', 'stream'],
     behaviorHints: { configurable: false, configurationRequired: false, epgProvider: true } as any,
-    stremioAddonsConfig: {
-        issuer: "https://stremio-addons.net",
-        signature: "eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0..AEkVpgWVbgdJjE3cp31T4Q.CPmNnZ_2DJV3-gvqMSQf3p23an-90tk1gFl9nd0GEgw27DAn6gBnKPMQsSn0bJwOC4xuGpGpswN5FqTaae6rPs1WQGbvAMINuihb2WTvMpBw3rE1Plt8S_rRvsW1FBWO.QTNtrqn1tT7IiJcZ-kO6PA"
-    }
 };
 
 const builder = new addonBuilder(manifest);
@@ -1766,7 +1762,7 @@ builder.defineCatalogHandler(async ({ id, type, extra }: { id: string; type: str
             isHomeCatalog = !!country;
         }
         if (!country) {
-            country = SUPPORTED_COUNTRIES.find(c => id === `vavoo_search_${c.id}`);
+            country = SUPPORTED_COUNTRIES.find(c => id === `snxvid_search_${c.id}`);
             isSearchCatalog = true;
         }
         if (!country) return { metas: [] };
@@ -1788,8 +1784,8 @@ builder.defineCatalogHandler(async ({ id, type, extra }: { id: string; type: str
         // Use metas cache when possible
         const countryKey = country.id;
         type MetasCacheEntry = { updatedAt: number; metas: any[] };
-        (globalThis as any).__vavooMetasCache = (globalThis as any).__vavooMetasCache || {};
-        const metasCache: Record<string, MetasCacheEntry> = (globalThis as any).__vavooMetasCache;
+        (globalThis as any).__sonixVideoMetasCache = (globalThis as any).__sonixVideoMetasCache || {};
+        const metasCache: Record<string, MetasCacheEntry> = (globalThis as any).__sonixVideoMetasCache;
         const isGuideRequest = !!(extra && typeof (extra as any).date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(String((extra as any).date).trim()));
         const guideDateStr = isGuideRequest ? String((extra as any).date).trim() : null;
         const skipVal = (extra && typeof (extra as any).skip !== 'undefined') ? Math.max(0, parseInt(String((extra as any).skip), 10) || 0) : null;
@@ -1930,7 +1926,7 @@ builder.defineCatalogHandler(async ({ id, type, extra }: { id: string; type: str
                     ? getItalyCoverLandscape(baseName) || getItalyGeneratedCoverLandscape(baseName) || actualLogoArt || fallbackArt || undefined
                     : getWorldCoverLandscape(baseName) || actualLogoArt || fallbackArt || undefined;
                 const cat = hint.cat;
-                const channelId = `vavoo_${encodeURIComponent(baseName)}|group:${country.id}`;
+                const channelId = `snxvid_${encodeURIComponent(baseName)}|group:${country.id}`;
 
                 let videos: any[] = [];
                 if (enableEpg && epg && typeof epg.getProgrammesForDate === 'function') {
@@ -2042,7 +2038,7 @@ builder.defineCatalogHandler(async ({ id, type, extra }: { id: string; type: str
                 } catch { }
             }
             return {
-                id: `vavoo_${encodeURIComponent(baseName)}|group:${country.id}`,
+                id: `snxvid_${encodeURIComponent(baseName)}|group:${country.id}`,
                 type: 'tv',
                 name: baseName,
                 poster: posterArt || actualLogoArt || getPlaceholderPoster(baseName),
@@ -2073,13 +2069,10 @@ builder.defineMetaHandler(async ({ type, id }: { type: string; id: string }) => 
     if (id === SONIX_PROMO_META_ID) {
         return { meta: buildSonixPromoMeta(getActiveBaseUrl()), cacheMaxAge: 300 };
     }
-    if (!id.startsWith('vavoo')) return { meta: null as any };
+    if (!id.startsWith('snxvid_')) return { meta: null as any };
     try {
-        // Parse id just like in stream handler
-        let rest = '';
-        if (id.startsWith('vavoo:')) rest = id.slice('vavoo:'.length);
-        else if (id.startsWith('vavoo_')) rest = id.slice('vavoo_'.length);
-        else if (id.startsWith('vavoo')) rest = id.slice('vavoo'.length);
+        // Strictly parse isolated video addon namespace only (never accept audio addon vavoo* IDs)
+        const rest = id.slice('snxvid_'.length);
         const [nameEnc, urlEnc] = (rest || '').split('|');
         const name = decodeURIComponent(nameEnc || 'Unknown');
         const vavooUrl = decodeURIComponent(urlEnc || '');
@@ -2232,16 +2225,15 @@ builder.defineStreamHandler(async ({ id }: { id: string }, req: any) => {
             };
         }
         id = cleanId;
-        // Accept both 'vavoo:<...>' (legacy) and 'vavoo_<...>' (current)
+        // Strictly accept isolated video addon namespace only (reject audio addon vavoo* IDs)
         let rest = '';
-        if (id.startsWith('vavoo:')) rest = id.slice('vavoo:'.length);
-        else if (id.startsWith('vavoo_')) rest = id.slice('vavoo_'.length);
+        if (id.startsWith('snxvid_')) rest = id.slice('snxvid_'.length);
         else return { streams: [] };
         const [nameEnc, urlEnc] = (rest || '').split('|');
         const name = decodeURIComponent(nameEnc || '');
         const urlDec = decodeURIComponent(urlEnc || '');
         const vavooUrl = urlDec;
-        // Group mode: id like vavoo_<baseName>|group:<cid>
+        // Group mode: id like snxvid_<baseName>|group:<cid>
         const isGroup = urlDec.startsWith('group:');
         const groupCid = isGroup ? urlDec.split(':')[1] : '';
         // Per-request proxy override via cfg path segments: /cfg-...-mfu_<b64url>-mfp_<b64url>/stream/...
@@ -3401,7 +3393,7 @@ app.get(['/cfg-:cfg/free/manifest.json', '/cfg-:cfg/force/manifest.json', '/cfg-
                 }),
                 // TV Search catalogs (search only)
                 ...countries.map(c => ({
-                    id: `vavoo_search_${c.id}`,
+                    id: `snxvid_search_${c.id}`,
                     type: 'tv' as const,
                     name: `🔎 ${c.name}`,
                     extra: [{ name: 'search', isRequired: true }]
@@ -3464,7 +3456,7 @@ app.get(['/:cfg/free/manifest.json', '/:cfg/manifest.json'], async (req: Request
                 }),
                 // TV Search catalogs (search only)
                 ...countries.map(c => ({
-                    id: `vavoo_search_${c.id}`,
+                    id: `snxvid_search_${c.id}`,
                     type: 'tv' as const,
                     name: `🔎 ${c.name}`,
                     extra: [{ name: 'search', isRequired: true }]
@@ -3511,7 +3503,7 @@ app.get(['/free/manifest.json', '/manifest.json'], async (req: Request, res: Res
             }),
             // TV Search catalogs (search only)
             ...countries.map(c => ({
-                id: `vavoo_search_${c.id}`,
+                id: `snxvid_search_${c.id}`,
                 type: 'tv' as const,
                 name: `🔎 ${c.name}`,
                 extra: [{ name: 'search', isRequired: true }]
@@ -3993,7 +3985,7 @@ async function updateLogosFromM3U(): Promise<number> {
             // Drop hints/metas resolved before these maps were populated
             resolvedHints['it'] = {};
             try { writeHints('it', {}); } catch { }
-            if ((globalThis as any).__vavooMetasCache) delete (globalThis as any).__vavooMetasCache['it'];
+            if ((globalThis as any).__sonixVideoMetasCache) delete (globalThis as any).__sonixVideoMetasCache['it'];
         }
         return added;
     } catch (e) {
@@ -4058,8 +4050,8 @@ async function refreshDailyCache() {
                     countries[c.id] = slim;
                     currentCache.countries[c.id] = slim;
                     writeCountryCatalogToDisk(c.id, { updatedAt: Date.now(), items: slim });
-                    if ((globalThis as any).__vavooMetasCache) {
-                        delete (globalThis as any).__vavooMetasCache[c.id];
+                    if ((globalThis as any).__sonixVideoMetasCache) {
+                        delete (globalThis as any).__sonixVideoMetasCache[c.id];
                     }
                     vdbg('Fetched', c.id, slim.length, 'items');
                 } else if (currentCache.countries[c.id]?.length) {
